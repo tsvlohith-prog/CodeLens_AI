@@ -29,6 +29,14 @@ SYSTEM_INSTRUCTION = (
 )
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL | re.IGNORECASE)
+_DELIMITER_TAG_RE = re.compile(
+    r"(?i)(</?\s*(?:source_code|execution_trace_json|comparison_trace_json|user_question)\b)"
+)
+
+
+def _escape_delimiter_tags(text: str) -> str:
+    """Prevent untrusted data from closing prompt XML data boundaries."""
+    return _DELIMITER_TAG_RE.sub(lambda m: m.group(1).replace("<", "&lt;"), text)
 
 
 def build_trace_prompt(
@@ -47,17 +55,17 @@ def build_trace_prompt(
     sections: list[str] = [f"Task: {task}"]
 
     if variable_name:
-        sections.append(f"Target variable: {redact_secrets(variable_name)}")
+        sections.append(f"Target variable: {_escape_delimiter_tags(redact_secrets(variable_name))}")
     if focus_step is not None:
         sections.append(f"Focus step index (0-based): {focus_step}")
 
-    clean_question = redact_secrets(question.strip())
+    clean_question = _escape_delimiter_tags(redact_secrets(question.strip()))
     if clean_question:
         sections.append(f"<user_question>\n{clean_question}\n</user_question>")
 
     effective_source = source_code or (trace.source_code if trace else None)
     if effective_source:
-        clean_source = redact_secrets(effective_source)
+        clean_source = _escape_delimiter_tags(redact_secrets(effective_source))
         if len(clean_source) > 6_000:
             clean_source = clean_source[:6_000] + "\n# [truncated for AI prompt]"
             warnings.append("Source code excerpt was truncated to fit prompt limits.")
@@ -65,7 +73,7 @@ def build_trace_prompt(
 
     if trace is not None:
         trace_json, trace_truncated = _compact_trace_json(trace, focus_step)
-        trace_json = redact_secrets(trace_json)
+        trace_json = _escape_delimiter_tags(redact_secrets(trace_json))
         if trace_truncated:
             warnings.append(
                 f"Execution trace was windowed to {HARD_MAX_EXPLANATION_EVENTS} "
@@ -82,7 +90,7 @@ def build_trace_prompt(
 
     if comparison_trace is not None:
         comp_json, comp_truncated = _compact_trace_json(comparison_trace, None)
-        comp_json = redact_secrets(comp_json)
+        comp_json = _escape_delimiter_tags(redact_secrets(comp_json))
         if comp_truncated:
             warnings.append("Comparison trace was windowed to fit prompt limits.")
         sections.append(

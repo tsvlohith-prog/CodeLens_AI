@@ -1,8 +1,9 @@
 """Minimal configuration loaded from environment variables."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -111,5 +112,108 @@ def get_ai_runtime_config() -> AIRuntimeConfig:
         ),
         platform_per_minute_limit=_parse_int(
             os.getenv("AI_PLATFORM_PER_MINUTE_LIMIT"), 10, minimum=0, maximum=600
+        ),
+    )
+
+
+DEFAULT_SPRITES_API_BASE_URL = "https://api.sprites.dev"
+DEFAULT_SPRITES_AGENT_PATH = "/home/sprite/codelens_agent/agent.py"
+
+
+def _validate_https_base_url(raw: str | None, default: str) -> str:
+    """Validate that a configured Sprites API base URL uses HTTPS cleanly."""
+    candidate = (raw or "").strip().rstrip("/") or default
+    parsed = urlparse(candidate)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError("SPRITES_API_BASE_URL must be a valid https:// URL.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("SPRITES_API_BASE_URL must not contain embedded credentials.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("SPRITES_API_BASE_URL must not contain query or fragment parts.")
+    return candidate
+
+
+@dataclass(frozen=True)
+class SpritesRuntimeConfig:
+    """Backend-only Fly.io Sprites 2 configuration read dynamically from env.
+
+    Security notes:
+    - `_token` uses `repr=False` so it is never printed in tracebacks or logs.
+    - `enabled` defaults to False (no remote execution or provisioning).
+    - `api_version` is fixed to `2026-12-01` (Sprites 2).
+    """
+
+    api_base_url: str
+    api_version: str
+    sprite_name: str | None
+    _token: str | None = field(default=None, repr=False)
+    enabled: bool = False
+    agent_path: str = DEFAULT_SPRITES_AGENT_PATH
+    request_timeout_sec: float = 15.0
+    exec_timeout_ms: int = 10_000
+    max_response_bytes: int = 524_288
+    max_output_bytes: int = 32_768
+    max_upload_bytes: int = 65_536
+
+    @property
+    def token_configured(self) -> bool:
+        return bool(self._token)
+
+    def public_summary(self) -> dict[str, str | int | float | bool | None]:
+        """Return safe non-secret diagnostics (never includes `_token`)."""
+        return {
+            "provider": "fly_sprites_2",
+            "api_base_url": self.api_base_url,
+            "api_version": self.api_version,
+            "sprite_name": self.sprite_name,
+            "token_configured": self.token_configured,
+            "enabled": self.enabled,
+            "agent_path": self.agent_path,
+            "request_timeout_sec": self.request_timeout_sec,
+            "exec_timeout_ms": self.exec_timeout_ms,
+            "max_response_bytes": self.max_response_bytes,
+            "max_output_bytes": self.max_output_bytes,
+            "max_upload_bytes": self.max_upload_bytes,
+        }
+
+
+def get_sprites_runtime_config() -> SpritesRuntimeConfig:
+    """Read current Sprites 2 settings dynamically (never exposes credentials)."""
+    raw_base_url = os.getenv("SPRITES_API_BASE_URL")
+    api_base_url = _validate_https_base_url(raw_base_url, DEFAULT_SPRITES_API_BASE_URL)
+    sprite_name = os.getenv("SPRITES_NAME", "").strip() or None
+    token = os.getenv("SPRITES_TOKEN", "").strip() or None
+    agent_path = os.getenv("SPRITES_AGENT_PATH", "").strip() or DEFAULT_SPRITES_AGENT_PATH
+
+    return SpritesRuntimeConfig(
+        api_base_url=api_base_url,
+        api_version=SPRITES_API_VERSION,
+        sprite_name=sprite_name,
+        _token=token,
+        enabled=_parse_bool(os.getenv("SPRITES_ENABLED"), False),
+        agent_path=agent_path,
+        request_timeout_sec=_parse_float(
+            os.getenv("SPRITES_REQUEST_TIMEOUT_SEC"), 15.0, minimum=1.0, maximum=30.0
+        ),
+        exec_timeout_ms=_parse_int(
+            os.getenv("SPRITES_EXEC_TIMEOUT_MS"), 10_000, minimum=100, maximum=30_000
+        ),
+        max_response_bytes=_parse_int(
+            os.getenv("SPRITES_MAX_RESPONSE_BYTES"),
+            524_288,
+            minimum=4_096,
+            maximum=2_097_152,
+        ),
+        max_output_bytes=_parse_int(
+            os.getenv("SPRITES_MAX_OUTPUT_BYTES"),
+            32_768,
+            minimum=1_024,
+            maximum=65_536,
+        ),
+        max_upload_bytes=_parse_int(
+            os.getenv("SPRITES_MAX_UPLOAD_BYTES"),
+            65_536,
+            minimum=1_024,
+            maximum=16_777_216,
         ),
     )

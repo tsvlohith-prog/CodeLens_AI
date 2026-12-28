@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.agent import router as agent_router
 from app.api.ai import router as ai_router
 from app.api.executions import router as executions_router
 from app.config import APP_ENV, APP_NAME, APP_VERSION, FRONTEND_ORIGINS
@@ -36,6 +37,7 @@ app.add_middleware(
 
 app.include_router(executions_router)
 app.include_router(ai_router)
+app.include_router(agent_router)
 
 
 @app.get("/")
