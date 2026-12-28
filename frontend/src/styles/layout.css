@@ -392,11 +392,15 @@
   .sidebar {
     width: var(--sidebar-width);
     transform: translateX(-100%);
+    visibility: hidden;
+    pointer-events: none;
     box-shadow: var(--shadow-md);
   }
 
   .sidebar--mobile-open {
     transform: translateX(0);
+    visibility: visible;
+    pointer-events: auto;
   }
 
   .sidebar--collapsed {
@@ -451,6 +455,8 @@
   .app-main,
   .app-main--collapsed {
     margin-left: 0;
+    width: 100%;
+    transition: none;
   }
 
   .btn.mobile-menu-btn {

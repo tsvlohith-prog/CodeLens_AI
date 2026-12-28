@@ -40,6 +40,19 @@ export function AppShell({
     setMobileMenuOpen(false);
   }, [activeRoute]);
 
+  // Always reset mobile drawer when crossing the desktop/mobile breakpoint
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mediaQuery = window.matchMedia('(max-width: 900px)');
+    const handleChange = () => {
+      setMobileMenuOpen(false);
+    };
+    mediaQuery.addEventListener('change', handleChange);
+    return () => mediaQuery.removeEventListener('change', handleChange);
+  }, []);
+
   useEffect(() => {
     if (!mobileMenuOpen) {
       return;

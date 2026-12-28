@@ -13,6 +13,10 @@ interface EditorPanelProps {
   fontSize: number;
   dirty?: boolean;
   onSaveDraft?: () => void;
+  readOnly?: boolean;
+  activeLine?: number | null;
+  statusBadgeLabel?: string;
+  statusBadgeTone?: 'ok' | 'warn' | 'cyan';
 }
 
 interface CursorPosition {
@@ -21,7 +25,7 @@ interface CursorPosition {
 }
 
 /**
- * Interactive Monaco Editor panel (Phase 2).
+ * Interactive Monaco Editor panel (Phase 2 + Phase 4 trace line highlighting).
  * Uses monaco-editor directly (no React wrapper) and lazy-loads only the
  * editor core, Python grammar, and editor.worker when mounted.
  */
@@ -34,16 +38,23 @@ export function EditorPanel({
   fontSize,
   dirty = false,
   onSaveDraft,
+  readOnly = false,
+  activeLine = null,
+  statusBadgeLabel,
+  statusBadgeTone = 'cyan',
 }: EditorPanelProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
   const monacoRef = useRef<typeof Monaco | null>(null);
+  const decorationsRef =
+    useRef<Monaco.editor.IEditorDecorationsCollection | null>(null);
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSaveDraft);
   const codeRef = useRef(code);
   const themeRef = useRef(theme);
   const fontSizeRef = useRef(fontSize);
   const languageRef = useRef(languageId);
+  const readOnlyRef = useRef(readOnly);
   const isApplyingExternalUpdateRef = useRef(false);
 
   const [ready, setReady] = useState(false);
@@ -78,6 +89,10 @@ export function EditorPanel({
     languageRef.current = languageId;
   }, [languageId]);
 
+  useEffect(() => {
+    readOnlyRef.current = readOnly;
+  }, [readOnly]);
+
   // Initialize Monaco Editor once while mounted
   useEffect(() => {
     const container = containerRef.current;
@@ -105,6 +120,8 @@ export function EditorPanel({
           fontFamily:
             "'JetBrains Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
           lineNumbers: 'on',
+          glyphMargin: true,
+          readOnly: readOnlyRef.current,
           matchBrackets: 'always',
           bracketPairColorization: { enabled: true },
           autoIndent: 'full',
@@ -114,7 +131,7 @@ export function EditorPanel({
           minimap: { enabled: false },
           scrollBeyondLastLine: false,
           smoothScrolling: true,
-          renderLineHighlight: 'all',
+          renderLineHighlight: readOnlyRef.current ? 'none' : 'all',
           roundedSelection: true,
           padding: { top: 14, bottom: 14 },
           automaticLayout: false,
@@ -127,17 +144,20 @@ export function EditorPanel({
         });
 
         editorRef.current = editorInstance;
+        decorationsRef.current = editorInstance.createDecorationsCollection();
 
         editorInstance.addCommand(
           monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS,
           () => {
-            onSaveRef.current?.();
+            if (!readOnlyRef.current) {
+              onSaveRef.current?.();
+            }
           },
         );
 
         disposables.push(
           editorInstance.onDidChangeModelContent(() => {
-            if (isApplyingExternalUpdateRef.current) {
+            if (isApplyingExternalUpdateRef.current || readOnlyRef.current) {
               return;
             }
             const nextValue = editorInstance.getValue();
@@ -178,6 +198,8 @@ export function EditorPanel({
     return () => {
       disposed = true;
       resizeObserver?.disconnect();
+      decorationsRef.current?.clear();
+      decorationsRef.current = null;
       for (const disposable of disposables) {
         disposable.dispose();
       }
@@ -187,7 +209,7 @@ export function EditorPanel({
     };
   }, []);
 
-  // Synchronize external code updates (sample switch / reset)
+  // Synchronize external code updates (sample switch, reset, or draft/trace toggle)
   useEffect(() => {
     const editorInstance = editorRef.current;
     if (!editorInstance) {
@@ -202,7 +224,49 @@ export function EditorPanel({
     editorInstance.setPosition({ lineNumber: 1, column: 1 });
     editorInstance.revealLine(1);
     isApplyingExternalUpdateRef.current = false;
-  }, [code]);
+  }, [ready, code]);
+
+  // Synchronize read-only mode (editable draft vs trace source view)
+  useEffect(() => {
+    editorRef.current?.updateOptions({
+      readOnly,
+      renderLineHighlight: readOnly ? 'none' : 'all',
+    });
+  }, [ready, readOnly]);
+
+  // Highlight active execution line during Time Machine playback
+  useEffect(() => {
+    const editorInstance = editorRef.current;
+    const monaco = monacoRef.current;
+    const collection = decorationsRef.current;
+    if (!ready || !editorInstance || !monaco || !collection) {
+      return;
+    }
+
+    const model = editorInstance.getModel();
+    if (
+      !model ||
+      activeLine === null ||
+      activeLine < 1 ||
+      activeLine > model.getLineCount()
+    ) {
+      collection.clear();
+      return;
+    }
+
+    collection.set([
+      {
+        range: new monaco.Range(activeLine, 1, activeLine, 1),
+        options: {
+          isWholeLine: true,
+          className: 'codelens-active-line',
+          glyphMarginClassName: 'codelens-active-glyph',
+          glyphMarginHoverMessage: { value: `Executing line ${activeLine}` },
+        },
+      },
+    ]);
+    editorInstance.revealLineInCenterIfOutsideViewport(activeLine);
+  }, [ready, activeLine, code]);
 
   // Synchronize theme changes without re-creating the editor
   useEffect(() => {
@@ -242,7 +306,7 @@ export function EditorPanel({
 
   const handleOpenReplace = () => {
     const editorInstance = editorRef.current;
-    if (!editorInstance) {
+    if (!editorInstance || readOnly) {
       return;
     }
     editorInstance.focus();
@@ -255,7 +319,6 @@ export function EditorPanel({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      // Fallback: select all in editor for manual copy
       const editorInstance = editorRef.current;
       const model = editorInstance?.getModel();
       if (editorInstance && model) {
@@ -266,19 +329,29 @@ export function EditorPanel({
   };
 
   return (
-    <section className="editor-shell" aria-label="Monaco Code Editor">
+    <section
+      className={`editor-shell${readOnly ? ' editor-shell--trace' : ''}`}
+      aria-label="Monaco Code Editor"
+    >
       <div className="editor-tabbar">
-        <div className="editor-tab">
-          <span className="pill pill--cyan" style={{ padding: '1px 6px' }}>
-            {languageConfig.shortLabel}
-          </span>
-          <span>{filename}</span>
-          {dirty ? (
-            <span
-              className="editor-dirty-dot"
-              title="Unsaved edits"
-              aria-label="Unsaved edits"
-            />
+        <div className="editor-tab-group">
+          <div className="editor-tab">
+            <span className="pill pill--cyan" style={{ padding: '1px 6px' }}>
+              {languageConfig.shortLabel}
+            </span>
+            <span>{filename}</span>
+            {dirty && !readOnly ? (
+              <span
+                className="editor-dirty-dot"
+                title="Unsaved edits"
+                aria-label="Unsaved edits"
+              />
+            ) : null}
+          </div>
+          {statusBadgeLabel ? (
+            <span className={`pill pill--${statusBadgeTone}`}>
+              {statusBadgeLabel}
+            </span>
           ) : null}
         </div>
 
@@ -296,8 +369,12 @@ export function EditorPanel({
             type="button"
             className="btn btn--ghost btn--sm"
             onClick={handleOpenReplace}
-            disabled={!ready}
-            title="Find & Replace (Ctrl+H)"
+            disabled={!ready || readOnly}
+            title={
+              readOnly
+                ? 'Replace disabled in read-only trace view'
+                : 'Find & Replace (Ctrl+H)'
+            }
           >
             Replace
           </button>
@@ -305,7 +382,7 @@ export function EditorPanel({
             type="button"
             className="btn btn--ghost btn--sm"
             onClick={() => void handleCopyCode()}
-            title="Copy editor contents"
+            title="Copy displayed code"
           >
             {copied ? 'Copied' : 'Copy'}
           </button>
@@ -339,7 +416,8 @@ export function EditorPanel({
         >
           {ready ? 'Monaco Ready' : loadError ? 'Editor Error' : 'Initializing…'}
           {' · '}
-          {languageConfig.label}
+          {readOnly ? 'Read-Only Trace' : languageConfig.label}
+          {activeLine ? ` · Exec Line ${activeLine}` : ''}
           {' · UTF-8'}
         </span>
         <span className="mono">
