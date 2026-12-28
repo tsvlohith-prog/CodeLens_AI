@@ -36,8 +36,8 @@ export function DashboardPage({
     <div className="stack">
       <PageHeader
         title="Dashboard"
-        badge="Phase 1"
-        subtitle="Workspace overview, live backend health, and quick-start Python previews. Execution, tracing, and AI arrive in upcoming phases."
+        badge="Phase 2"
+        subtitle="Workspace overview, live backend health, and starter Python samples. Monaco Editor is active in Code Studio; execution and AI arrive next."
         actions={
           <button
             type="button"
@@ -105,9 +105,9 @@ export function DashboardPage({
         </div>
 
         <div className="panel stat-tile">
-          <span className="stat-label">Sample Previews</span>
+          <span className="stat-label">Sample Programs</span>
           <span className="stat-value">{SAMPLE_PROGRAMS.length}</span>
-          <span className="stat-meta">Read-only Python snippets</span>
+          <span className="stat-meta">Editable in Monaco Editor</span>
         </div>
       </section>
 
@@ -135,7 +135,11 @@ export function DashboardPage({
                 <span className="icon-box">
                   <RouteIcon route={tool.route} size={18} />
                 </span>
-                <span className="pill">{tool.phase}</span>
+                <span
+                  className={tool.availableNow ? 'pill pill--ok' : 'pill'}
+                >
+                  {tool.phase}
+                </span>
               </div>
               <h3 className="panel-title">{tool.title}</h3>
               <p className="panel-subtitle" style={{ marginTop: 6 }}>
@@ -158,8 +162,8 @@ export function DashboardPage({
           <EmptyState
             compact
             icon={<IconCode size={18} />}
-            title="No saved programs yet"
-            description="Saving and reopening user scripts will connect to SQLite after the Monaco Editor lands in Phase 2."
+            title="No backend-saved programs yet"
+            description="Code Studio currently saves local browser drafts. SQLite-backed saved programs will arrive alongside execution storage."
             action={
               <button
                 type="button"
@@ -207,14 +211,14 @@ export function DashboardPage({
               Quick-Start Examples
             </h2>
             <p className="panel-subtitle">
-              Sample preview snippets only — clicking opens them in Code Studio
-              without executing them.
+              Clicking opens the Python sample in Monaco Editor without
+              executing it.
             </p>
           </div>
-          <span className="pill pill--cyan">Sample Preview</span>
+          <span className="pill pill--cyan">{SAMPLE_PROGRAMS.length} Samples</span>
         </div>
 
-        <div className="grid-2">
+        <div className="grid-3">
           {SAMPLE_PROGRAMS.map((sample) => (
             <button
               key={sample.id}

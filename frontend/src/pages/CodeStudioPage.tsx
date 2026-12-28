@@ -10,13 +10,27 @@ import {
 } from '../components/Icons';
 import { PageHeader } from '../components/PageHeader';
 import { SAMPLE_PROGRAMS, type SampleProgram } from '../data/samples';
+import { EDITOR_LANGUAGES } from '../editor/languages';
+import {
+  EDITOR_THEMES,
+  isEditorThemeId,
+  type EditorThemeId,
+} from '../editor/themes';
 
 type InspectorTab = 'variables' | 'stack' | 'memory' | 'console';
 
 interface CodeStudioPageProps {
   selectedSample: SampleProgram;
+  code: string;
+  dirty: boolean;
+  saveStatus: string | null;
+  onChangeCode: (nextCode: string) => void;
   onSelectSample: (sample: SampleProgram) => void;
+  onResetCode: () => void;
+  onSaveDraft: () => void;
   editorFontSize: number;
+  editorTheme: EditorThemeId;
+  onChangeEditorTheme: (theme: EditorThemeId) => void;
 }
 
 const INSPECTOR_TABS: { id: InspectorTab; label: string }[] = [
@@ -28,8 +42,16 @@ const INSPECTOR_TABS: { id: InspectorTab; label: string }[] = [
 
 export function CodeStudioPage({
   selectedSample,
+  code,
+  dirty,
+  saveStatus,
+  onChangeCode,
   onSelectSample,
+  onResetCode,
+  onSaveDraft,
   editorFontSize,
+  editorTheme,
+  onChangeEditorTheme,
 }: CodeStudioPageProps) {
   const [activeTab, setActiveTab] = useState<InspectorTab>('variables');
 
@@ -45,16 +67,17 @@ export function CodeStudioPage({
     <div className="stack">
       <PageHeader
         title="Code Studio"
-        badge="Editor: Phase 2 · Execution: Phase 3–4"
-        subtitle="Workspace layout prepared for Monaco Editor, remote Python execution, and live trace visualization."
+        badge="Editor: Phase 2 Ready · Execution: Phase 3–4"
+        subtitle="Edit Python code with Monaco Editor, switch themes, search/replace, and load starter examples. Remote execution arrives next."
       />
 
       <div className="notice notice--info" role="note">
         <IconInfo size={17} />
         <span>
-          <strong>Preview mode:</strong> Monaco Editor, remote code execution,
-          and step-by-step tracing are not enabled yet. You can switch between
-          static Python sample previews below.
+          <strong>Safe editing mode:</strong> Monaco Editor is active for Python
+          editing. User code is <strong>never executed locally</strong>; isolated
+          remote execution and step-by-step tracing are planned for Phases 3–4
+          and 7.
         </span>
       </div>
 
@@ -67,14 +90,20 @@ export function CodeStudioPage({
             id="studio-language"
             className="select-control"
             value="python"
-            disabled
-            title="Python ships first; C, Java, and JavaScript are planned later"
+            onChange={() => {
+              // Additional languages are prepared in src/editor/languages.ts
+            }}
+            title="Python 3 is active; C, Java, and JavaScript are planned later"
           >
-            <option value="python">Python 3</option>
+            {EDITOR_LANGUAGES.map((lang) => (
+              <option key={lang.id} value={lang.id} disabled={!lang.enabled}>
+                {lang.label}
+              </option>
+            ))}
           </select>
 
           <label htmlFor="studio-sample" className="sr-only">
-            Sample preview
+            Sample program
           </label>
           <select
             id="studio-sample"
@@ -91,7 +120,28 @@ export function CodeStudioPage({
           >
             {SAMPLE_PROGRAMS.map((sample) => (
               <option key={sample.id} value={sample.id}>
-                Sample: {sample.title}
+                {sample.category}: {sample.title}
+              </option>
+            ))}
+          </select>
+
+          <label htmlFor="studio-theme" className="sr-only">
+            Editor theme
+          </label>
+          <select
+            id="studio-theme"
+            className="select-control"
+            value={editorTheme}
+            onChange={(event) => {
+              if (isEditorThemeId(event.target.value)) {
+                onChangeEditorTheme(event.target.value);
+              }
+            }}
+            title="Monaco Editor theme (synced with Settings)"
+          >
+            {EDITOR_THEMES.map((theme) => (
+              <option key={theme.id} value={theme.id}>
+                Theme: {theme.label}
               </option>
             ))}
           </select>
@@ -106,7 +156,8 @@ export function CodeStudioPage({
           <button
             type="button"
             className="btn btn--sm"
-            onClick={() => onSelectSample(SAMPLE_PROGRAMS[0])}
+            onClick={onResetCode}
+            title="Restore the selected sample's original code"
           >
             <IconRefresh size={14} />
             <span>Reset</span>
@@ -114,11 +165,24 @@ export function CodeStudioPage({
         </div>
 
         <div className="toolbar-group">
+          {saveStatus ? (
+            <span className="pill pill--ok" role="status">
+              {saveStatus}
+            </span>
+          ) : null}
+          <button
+            type="button"
+            className="btn btn--sm"
+            onClick={onSaveDraft}
+            title="Save draft to local browser storage (Ctrl+S)"
+          >
+            Save draft
+          </button>
           <button
             type="button"
             className="btn btn--primary btn--sm"
             disabled
-            title="Available after Phase 3 execution engine"
+            title="Remote execution arrives in Phase 3 (never executed locally)"
           >
             <IconPlay size={14} />
             <span>Run</span>
@@ -141,19 +205,20 @@ export function CodeStudioPage({
             <IconBug size={14} />
             <span>Debug</span>
           </button>
-          <button
-            type="button"
-            className="btn btn--sm"
-            disabled
-            title="Saving programs arrives in Phase 2"
-          >
-            Save
-          </button>
         </div>
       </div>
 
       <div className="grid-studio">
-        <EditorPanel sample={selectedSample} fontSize={editorFontSize} />
+        <EditorPanel
+          code={code}
+          onChange={onChangeCode}
+          filename={selectedSample.filename}
+          languageId="python"
+          theme={editorTheme}
+          fontSize={editorFontSize}
+          dirty={dirty}
+          onSaveDraft={onSaveDraft}
+        />
 
         <aside className="panel panel--flush" aria-label="Execution Inspector">
           <div className="tabs-bar" role="tablist" aria-label="Inspector tabs">

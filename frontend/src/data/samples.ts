@@ -10,8 +10,8 @@ export interface SampleProgram {
 }
 
 /**
- * Static preview examples only — NOT executed yet.
- * Actual Python execution and tracing will be added in Phase 3 / Phase 7.
+ * Starter Python sample library.
+ * Code is editable in Monaco Editor but is NOT executed locally yet.
  */
 export const SAMPLE_PROGRAMS: SampleProgram[] = [
   {
@@ -28,12 +28,12 @@ export const SAMPLE_PROGRAMS: SampleProgram[] = [
 
 
 result = factorial(4)
-print(result)`,
+print(f"4! = {result}")`,
   },
   {
     id: 'variables-arithmetic',
     title: 'Variables & State',
-    category: 'Basics',
+    category: 'Variables',
     filename: 'variables.py',
     description:
       'Simple assignments and arithmetic for observing variable updates.',
@@ -41,7 +41,30 @@ print(result)`,
 y = 20
 z = x + y
 x = z * 2
-print(x, y, z)`,
+swapped_a, swapped_b = y, z
+print(x, y, z, swapped_a, swapped_b)`,
+  },
+  {
+    id: 'conditions-grading',
+    title: 'Grade Classifier',
+    category: 'Conditions',
+    filename: 'conditions.py',
+    description:
+      'Multi-branch if/elif/else decision flow for tracing conditional paths.',
+    code: `def classify_score(score: int) -> str:
+    if score >= 90:
+        return "A"
+    elif score >= 75:
+        return "B"
+    elif score >= 60:
+        return "C"
+    elif score >= 40:
+        return "D"
+    return "F"
+
+
+for marks in [94, 78, 52, 31]:
+    print(marks, "->", classify_score(marks))`,
   },
   {
     id: 'loop-accumulation',
@@ -53,10 +76,73 @@ print(x, y, z)`,
     code: `numbers = [3, 7, 2, 9, 4]
 total = 0
 
-for value in numbers:
+for index, value in enumerate(numbers):
     total += value
+    print(f"step {index}: added {value}, total={total}")
 
-print("Total:", total)`,
+print("Final total:", total)`,
+  },
+  {
+    id: 'functions-defaults',
+    title: 'Functions & Defaults',
+    category: 'Functions',
+    filename: 'functions.py',
+    description:
+      'Shows parameter passing, default arguments, and composed return values.',
+    code: `def apply_discount(price: float, percent: float = 10.0) -> float:
+    discount = price * (percent / 100)
+    return round(price - discount, 2)
+
+
+def checkout_total(prices: list[float], tax_rate: float = 0.18) -> float:
+    subtotal = sum(apply_discount(item) for item in prices)
+    return round(subtotal * (1 + tax_rate), 2)
+
+
+print("Payable:", checkout_total([199.0, 349.0, 120.0]))`,
+  },
+  {
+    id: 'lists-slicing',
+    title: 'Lists & Slicing',
+    category: 'Arrays & Lists',
+    filename: 'lists.py',
+    description:
+      'Mutates lists in place and compares references with shallow slices.',
+    code: `items = [10, 20, 30, 40]
+alias = items
+copy_slice = items[:]
+
+items.append(50)
+copy_slice[0] = 99
+
+print("items:", items)
+print("alias:", alias)
+print("copy_slice:", copy_slice)
+print("reversed:", items[::-1])`,
+  },
+  {
+    id: 'bubble-sort',
+    title: 'Bubble Sort',
+    category: 'Sorting',
+    filename: 'bubble_sort.py',
+    description:
+      'Nested loop sorting with adjacent swaps and an early-exit optimization.',
+    code: `def bubble_sort(nums: list[int]) -> list[int]:
+    arr = nums[:]
+    n = len(arr)
+    for i in range(n):
+        swapped = False
+        for j in range(0, n - i - 1):
+            if arr[j] > arr[j + 1]:
+                arr[j], arr[j + 1] = arr[j + 1], arr[j]
+                swapped = True
+        if not swapped:
+            break
+    return arr
+
+
+data = [64, 34, 25, 12, 22, 11]
+print("Sorted:", bubble_sort(data))`,
   },
   {
     id: 'binary-search',
@@ -78,7 +164,46 @@ print("Total:", total)`,
     return -1
 
 
-print(binary_search([2, 5, 8, 12, 16, 23], 16))`,
+sorted_nums = [2, 5, 8, 12, 16, 23, 38]
+print("Index of 16:", binary_search(sorted_nums, 16))`,
+  },
+  {
+    id: 'bst-traversal',
+    title: 'BST Traversal',
+    category: 'Trees',
+    filename: 'bst_traversal.py',
+    description:
+      'Builds a minimal binary search tree and returns its sorted in-order walk.',
+    code: `class Node:
+    def __init__(self, value: int) -> None:
+        self.value = value
+        self.left: Node | None = None
+        self.right: Node | None = None
+
+
+def insert(root: Node | None, value: int) -> Node:
+    if root is None:
+        return Node(value)
+    if value < root.value:
+        root.left = insert(root.left, value)
+    else:
+        root.right = insert(root.right, value)
+    return root
+
+
+def inorder(root: Node | None, out: list[int]) -> list[int]:
+    if root is not None:
+        inorder(root.left, out)
+        out.append(root.value)
+        inorder(root.right, out)
+    return out
+
+
+tree: Node | None = None
+for key in [8, 3, 10, 1, 6, 14]:
+    tree = insert(tree, key)
+
+print("In-order:", inorder(tree, []))`,
   },
 ];
 
@@ -95,10 +220,10 @@ export const PLATFORM_TOOLS: PlatformToolSummary[] = [
   {
     id: 'studio',
     title: 'Code Studio',
-    description: 'Monaco editor workspace, trace timeline, and output console.',
-    phase: 'Phase 2–4',
+    description: 'Monaco editor workspace ready for trace timeline and console.',
+    phase: 'Phase 2 Ready',
     route: 'studio',
-    availableNow: false,
+    availableNow: true,
   },
   {
     id: 'dsa',

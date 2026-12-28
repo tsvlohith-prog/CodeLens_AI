@@ -1,6 +1,11 @@
 import { IconRefresh, IconShield } from '../components/Icons';
 import { PageHeader } from '../components/PageHeader';
 import { API_BASE_URL } from '../config';
+import {
+  EDITOR_THEMES,
+  isEditorThemeId,
+  type EditorThemeId,
+} from '../editor/themes';
 import type { BackendHealthSnapshot } from '../hooks/useBackendHealth';
 
 interface SettingsPageProps {
@@ -9,6 +14,8 @@ interface SettingsPageProps {
   onToggleSidebar: () => void;
   editorFontSize: number;
   onChangeEditorFontSize: (size: number) => void;
+  editorTheme: EditorThemeId;
+  onChangeEditorTheme: (theme: EditorThemeId) => void;
 }
 
 export function SettingsPage({
@@ -17,6 +24,8 @@ export function SettingsPage({
   onToggleSidebar,
   editorFontSize,
   onChangeEditorFontSize,
+  editorTheme,
+  onChangeEditorTheme,
 }: SettingsPageProps) {
   const integrations = [
     {
@@ -43,9 +52,9 @@ export function SettingsPage({
     },
     {
       name: 'Monaco Editor',
-      detail: 'Phase 2 integration',
-      status: 'Planned',
-      pillClass: '',
+      detail: 'monaco-editor 0.58.0 (Python 3)',
+      status: 'Ready',
+      pillClass: 'pill--ok',
     },
     {
       name: 'Python Trace Engine',
@@ -71,8 +80,8 @@ export function SettingsPage({
     <div className="stack">
       <PageHeader
         title="Settings"
-        badge="Phase 1"
-        subtitle="Live backend status, lightweight UI preferences, and read-only integration readiness."
+        badge="Phase 2"
+        subtitle="Live backend status, editor preferences, and read-only integration readiness."
       />
 
       <div className="grid-2">
@@ -155,11 +164,38 @@ export function SettingsPage({
 
           <div className="details-row">
             <div>
-              <label htmlFor="preview-font-size" style={{ fontWeight: 500 }}>
-                Code Preview Font Size
+              <label htmlFor="settings-editor-theme" style={{ fontWeight: 500 }}>
+                Editor Theme
               </label>
               <div className="subtle-text">
-                Applies to the Code Studio editor slot.
+                Synced directly with Monaco Editor in Code Studio.
+              </div>
+            </div>
+            <select
+              id="settings-editor-theme"
+              className="select-control"
+              value={editorTheme}
+              onChange={(event) => {
+                if (isEditorThemeId(event.target.value)) {
+                  onChangeEditorTheme(event.target.value);
+                }
+              }}
+            >
+              {EDITOR_THEMES.map((theme) => (
+                <option key={theme.id} value={theme.id}>
+                  {theme.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="details-row">
+            <div>
+              <label htmlFor="preview-font-size" style={{ fontWeight: 500 }}>
+                Editor Font Size
+              </label>
+              <div className="subtle-text">
+                Synced directly with Monaco Editor in Code Studio.
               </div>
             </div>
             <div className="range-row">
