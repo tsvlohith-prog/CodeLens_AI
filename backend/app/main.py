@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.ai import router as ai_router
 from app.api.executions import router as executions_router
 from app.config import APP_ENV, APP_NAME, APP_VERSION, FRONTEND_ORIGINS
 from app.db import check_db_health, init_db
@@ -29,11 +30,12 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=FRONTEND_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type"],
 )
 
 app.include_router(executions_router)
+app.include_router(ai_router)
 
 
 @app.get("/")
