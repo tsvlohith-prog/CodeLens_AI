@@ -23,6 +23,7 @@ if BUNDLE_PARENT not in sys.path:
 from codelens_agent import agent as agent_mod  # noqa: E402
 from codelens_agent.agent import (  # noqa: E402
     _enforce_output_budget,
+    _gateway_get_json,
     _is_valid_job_task_path,
     _safe_cleanup_task_file,
     _safe_read_task_file,
@@ -46,11 +47,13 @@ from codelens_agent.validators import (  # noqa: E402
     MAX_OUTPUT_BYTES,
     ValidationError,
     sanitize_untrusted_text,
+    validate_repo_allowlist,
     validate_repo_path,
     validate_task_envelope,
 )
 
 from app.api import agent as agent_api  # noqa: E402
+from app.config import get_sprites_runtime_config  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services.agent_service import AgentService  # noqa: E402
 from app.services.ai.manager import AIProviderManager  # noqa: E402
@@ -570,6 +573,7 @@ class SpriteAgentBundleTests(unittest.TestCase):
             {"task": "investigate_repo", "owner": "acme", "repo": "sample", "max_files": 1},
             connector_runner=lambda argv, timeout: (0, _fake_discovery_json(gw_url), ""),
             gateway_transport=fake_gateway,
+            allowed_repos=("acme/sample",),
         )
         self.assertTrue(res["ok"])
         self.assertTrue(res["static_analysis_only"])
@@ -793,6 +797,220 @@ class SpriteAgentBundleTests(unittest.TestCase):
         ):
             self.assertEqual(sanitize_untrusted_text(safe_ident), safe_ident, safe_ident)
 
+    def test_phase_7_8_repo_allowlist_and_gateway_scope(self) -> None:
+        # 1. Agent-side allowlist validation (exact match, case-insensitive, fail-closed)
+        validate_repo_allowlist("Test-User", "CodeLens-Demo", ("test-user/codelens-demo",))
+        for bad_target in (
+            ("test-user", "codelens-demo2"),
+            ("test-user", "other-repo"),
+            ("other-user", "codelens-demo"),
+        ):
+            with self.assertRaises(ValidationError):
+                validate_repo_allowlist(bad_target[0], bad_target[1], ("test-user/codelens-demo",))
+
+        for bad_allowlist in (("*/*",), ("onlyowner",), ("../evil",), ("a/b/c",), (123,)):
+            with self.assertRaises(ValidationError):
+                validate_repo_allowlist("acme", "demo", bad_allowlist)  # type: ignore[arg-type]
+
+        # 2. run_task_dict rejects disallowed repo before connector discovery or gateway call
+        runner_called = False
+        gw_called = False
+
+        def fail_runner(argv, timeout):
+            nonlocal runner_called
+            runner_called = True
+            raise AssertionError("connector_runner must not be called")
+
+        def fail_gw(url, timeout, max_bytes):
+            nonlocal gw_called
+            gw_called = True
+            raise AssertionError("gateway_transport must not be called")
+
+        blocked = run_task_dict(
+            {"task": "investigate_repo", "owner": "evil", "repo": "other"},
+            connector_runner=fail_runner,
+            gateway_transport=fail_gw,
+            allowed_repos=("test-user/codelens-demo",),
+        )
+        self.assertFalse(blocked["ok"])
+        self.assertFalse(runner_called)
+        self.assertFalse(gw_called)
+        self.assertIn("allowlist", blocked["error"].lower())
+
+        # 3. _gateway_get_json enforces exact repo URL prefix (prevents prefix confusion)
+        prefix = "https://gw-node.internal-net/v1/gateway/github/conn-1/repos/test-user/codelens-demo"
+        for bad_url in (
+            f"{prefix}2",
+            f"{prefix}2/contents/a.py",
+            "https://gw-node.internal-net/v1/gateway/github/conn-1/user/repos",
+            "https://gw-node.internal-net/v1/gateway/github/conn-1/repos/other/repo",
+        ):
+            with self.assertRaises(RuntimeError):
+                _gateway_get_json(
+                    bad_url,
+                    transport=fail_gw,
+                    deadline=time.monotonic() + 5.0,
+                    allowed_prefix=prefix,
+                )
+        self.assertFalse(gw_called)
+
+        # 4. HTTPS validation remains strict (do NOT weaken sprite.internal yet)
+        self.assertIsNone(
+            validate_discovered_gateway_url("http://sprite.internal/v1/gateway/github/conn-1")
+        )
+
+    def test_phase_7_8_2_fail_closed_allowlist_agent_and_main(self) -> None:
+        import io
+        import stat as _stat
+
+        # (a) validate_repo_allowlist rejects None and empty collections
+        for empty_al in (None, (), [], frozenset()):
+            with self.assertRaises(ValidationError):
+                validate_repo_allowlist("acme", "demo", empty_al)
+
+        # (b) run_task_dict rejects investigation tasks with None or empty allowlist before discovery/gateway
+        called = {"runner": False, "gw": False}
+
+        def fail_runner(argv, timeout):
+            called["runner"] = True
+            raise AssertionError("connector_runner must not run")
+
+        def fail_gw(url, timeout, max_bytes):
+            called["gw"] = True
+            raise AssertionError("gateway_transport must not run")
+
+        for empty_al in (None, ()):
+            for task_payload in (
+                {"task": "investigate_repo", "owner": "acme", "repo": "demo"},
+                {"task": "inspect_file", "owner": "acme", "repo": "demo", "target_path": "a.py"},
+            ):
+                out = run_task_dict(
+                    task_payload,
+                    connector_runner=fail_runner,
+                    gateway_transport=fail_gw,
+                    allowed_repos=empty_al,
+                )
+                self.assertFalse(out["ok"])
+                self.assertIn("allowlist", out["error"].lower())
+        self.assertFalse(called["runner"])
+        self.assertFalse(called["gw"])
+
+        # (c) agent.py main() with missing, valid, malformed, symlinked allowlist & task.json override
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "jobs"
+            bundle_dir = Path(tmp) / "bundle"
+            bundle_dir.mkdir(parents=True)
+            allowlist_file = bundle_dir / "allowed_repos.json"
+
+            def run_main_with_task(task_dict: dict, *, allowlist_override: Path = allowlist_file):
+                job_dir = prefix / "deadbeef1234"
+                job_dir.mkdir(parents=True, exist_ok=True)
+                task_file = job_dir / "task.json"
+                task_file.write_text(json.dumps(task_dict), encoding="utf-8")
+                buf = io.StringIO()
+                disc_called = False
+
+                def fake_discover(*args, **kwargs):
+                    nonlocal disc_called
+                    disc_called = True
+                    return DiscoveryResult(
+                        discovery_available=True,
+                        github_configured=False,
+                        connectors=[],
+                        available_providers=["github"],
+                        diagnostic="No authorized GitHub connector was discovered for this Sprite.",
+                        reason_code="no_github_connection",
+                    )
+
+                with patch.object(agent_mod, "_JOB_DIR_PREFIX", prefix), patch.object(
+                    agent_mod, "_ALLOWED_REPOS_PATH", allowlist_override
+                ), patch.object(agent_mod, "discover_connectors", side_effect=fake_discover), patch.object(
+                    sys, "stdout", buf
+                ):
+                    rc = agent_mod.main([str(task_file)])
+                return rc, json.loads(buf.getvalue()), disc_called
+
+            # 1. Missing allowed_repos.json -> investigate_repo rejected before discovery
+            rc_inv, body_inv, disc_inv = run_main_with_task(
+                {"task": "investigate_repo", "owner": "acme", "repo": "demo"}
+            )
+            self.assertEqual(rc_inv, 1)
+            self.assertFalse(body_inv["ok"])
+            self.assertFalse(disc_inv)
+            self.assertIn("allowlist", body_inv["error"].lower())
+
+            # 2. Missing allowed_repos.json -> discover_connectors still succeeds
+            rc_disc, body_disc, disc_disc = run_main_with_task({"task": "discover_connectors"})
+            self.assertEqual(rc_disc, 0)
+            self.assertTrue(body_disc["ok"])
+            self.assertTrue(body_disc["discovery_available"])
+            self.assertTrue(disc_disc)
+
+            # 3. task.json cannot supply allowed_repos to bypass missing config
+            rc_ovr, body_ovr, disc_ovr = run_main_with_task(
+                {
+                    "task": "investigate_repo",
+                    "owner": "evil",
+                    "repo": "repo",
+                    "allowed_repos": ["evil/repo"],
+                }
+            )
+            self.assertEqual(rc_ovr, 1)
+            self.assertFalse(body_ovr["ok"])
+            self.assertFalse(disc_ovr)
+
+            # 4. Malformed / invalid schema / bad entry allowlist rejected before discovery
+            for bad_content in (
+                "{not-json",
+                '{"allowed_repos": ["*/*"]}',
+                '{"allowed_repos": ["onlyowner"]}',
+                '{"allowed_repos": ["acme/demo"], "extra": 1}',
+                '{"allowed_repos": "acme/demo"}',
+                '{"allowed_repos": [123]}',
+                '{"allowed_repos": []}',
+            ):
+                allowlist_file.write_text(bad_content, encoding="utf-8")
+                rc_bad, body_bad, disc_bad = run_main_with_task(
+                    {"task": "investigate_repo", "owner": "acme", "repo": "demo"}
+                )
+                self.assertEqual(rc_bad, 1, bad_content)
+                self.assertFalse(body_bad["ok"], bad_content)
+                self.assertFalse(disc_bad, bad_content)
+
+            # 5. Symlinked allowed_repos.json rejected before discovery
+            allowlist_file.write_text('{"allowed_repos": ["acme/demo"]}', encoding="utf-8")
+            real_lstat = os.lstat
+
+            def fake_lstat_allowlist_link(path):
+                if Path(path) == allowlist_file:
+                    return os.stat_result((_stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                return real_lstat(path)
+
+            with patch.object(os, "lstat", side_effect=fake_lstat_allowlist_link):
+                rc_sym, body_sym, disc_sym = run_main_with_task(
+                    {"task": "investigate_repo", "owner": "acme", "repo": "demo"}
+                )
+            self.assertEqual(rc_sym, 1)
+            self.assertFalse(body_sym["ok"])
+            self.assertFalse(disc_sym)
+            self.assertIn("regular", body_sym["error"].lower())
+
+            # 6. Valid allowed_repos.json permits exact approved repo (case-insensitive) and blocks others
+            allowlist_file.write_text('{"allowed_repos": ["Acme/Demo"]}', encoding="utf-8")
+            rc_ok, body_ok, disc_ok = run_main_with_task(
+                {"task": "investigate_repo", "owner": "acme", "repo": "demo"}
+            )
+            self.assertTrue(disc_ok)  # passed allowlist check; stopped only because no live connector
+            self.assertFalse(body_ok["connector_configured"])
+
+            rc_blk, body_blk, disc_blk = run_main_with_task(
+                {"task": "investigate_repo", "owner": "acme", "repo": "demo2"}
+            )
+            self.assertEqual(rc_blk, 1)
+            self.assertFalse(body_blk["ok"])
+            self.assertFalse(disc_blk)
+            self.assertIn("allowlist", body_blk["error"].lower())
+
 
 class AgentApiAndServiceTests(unittest.TestCase):
     def _env_enabled(self):
@@ -802,6 +1020,7 @@ class AgentApiAndServiceTests(unittest.TestCase):
                 "SPRITES_ENABLED": "true",
                 "SPRITES_TOKEN": "fly_agent_test_secret_12345",
                 "SPRITES_NAME": "codelens-agent",
+                "SPRITES_ALLOWED_REPOS": "acme/demo",
             },
             clear=False,
         )
@@ -1079,6 +1298,132 @@ class AgentApiAndServiceTests(unittest.TestCase):
         with self._env_enabled(), patch.object(agent_api, "get_agent_service", return_value=svc_unavail):
             status3, _, _ = call_api("GET", "/api/agent/connectors")
             self.assertEqual(status3, 503)
+
+    def test_phase_7_8_backend_repo_allowlist_enforcement(self) -> None:
+        # Config parser validation & normalization
+        with patch.dict(os.environ, {"SPRITES_ALLOWED_REPOS": ""}, clear=False):
+            self.assertEqual(get_sprites_runtime_config().allowed_repos, ())
+        with patch.dict(
+            os.environ,
+            {"SPRITES_ALLOWED_REPOS": "Test-User/CodeLens-Demo, acme/sample , test-user/codelens-demo"},
+            clear=False,
+        ):
+            cfg = get_sprites_runtime_config()
+            self.assertEqual(cfg.allowed_repos, ("acme/sample", "test-user/codelens-demo"))
+            self.assertEqual(
+                cfg.public_summary()["allowed_repos"],
+                ["acme/sample", "test-user/codelens-demo"],
+            )
+        for bad_env in ("*/*", "onlyowner", "a/b/c", "../repo", "owner/.."):
+            with patch.dict(os.environ, {"SPRITES_ALLOWED_REPOS": bad_env}, clear=False):
+                with self.assertRaises(ValueError):
+                    get_sprites_runtime_config()
+
+        ok_out = {
+            "ok": True,
+            "task": "investigate_repo",
+            "static_analysis_only": True,
+            "executed_repo_code": False,
+            "connector_configured": True,
+            "discovery_available": True,
+            "connectors": [],
+            "available_providers": ["github"],
+            "owner": "test-user",
+            "repo": "codelens-demo",
+            "ref": "main",
+            "default_branch": "main",
+            "description": "Demo repo",
+            "tree_preview": ["README.md", "src/app.py"],
+            "tree_truncated": False,
+            "files_analyzed": [],
+            "readme_injection_flags": [],
+            "truncated": False,
+            "warnings": [],
+            "error": None,
+        }
+        adapter = _FakeAdapter(ok_out)
+        svc = AgentService(adapter=adapter)
+        with self._env_enabled(), patch.dict(
+            os.environ, {"SPRITES_ALLOWED_REPOS": "test-user/codelens-demo"}, clear=False
+        ), patch.object(agent_api, "get_agent_service", return_value=svc):
+            # Disallowed repo -> 403 and zero Sprite calls
+            bad_st, _, bad_body = call_api(
+                "POST",
+                "/api/agent/investigate",
+                {"task": "investigate_repo", "owner": "other", "repo": "secret"},
+            )
+            self.assertEqual(bad_st, 403)
+            self.assertEqual(bad_body["detail"]["code"], "repository_not_allowed")
+            self.assertEqual(adapter.calls, [])
+
+            # Approved repo (case-insensitive) -> 200
+            ok_st, _, _ = call_api(
+                "POST",
+                "/api/agent/investigate",
+                {"task": "investigate_repo", "owner": "Test-User", "repo": "CodeLens-Demo"},
+            )
+            self.assertEqual(ok_st, 200)
+            self.assertEqual(len(adapter.calls), 1)
+
+        # Malformed SPRITES_ALLOWED_REPOS fails closed with 500 and zero Sprite calls
+        adapter2 = _FakeAdapter(ok_out)
+        svc2 = AgentService(adapter=adapter2)
+        with self._env_enabled(), patch.dict(
+            os.environ, {"SPRITES_ALLOWED_REPOS": "*/*"}, clear=False
+        ), patch.object(agent_api, "get_agent_service", return_value=svc2):
+            err_st, _, err_body = call_api(
+                "POST",
+                "/api/agent/investigate",
+                {"task": "investigate_repo", "owner": "test-user", "repo": "codelens-demo"},
+            )
+            self.assertEqual(err_st, 500)
+            self.assertEqual(err_body["detail"]["code"], "invalid_sprites_config")
+            self.assertEqual(adapter2.calls, [])
+
+        # Empty allowlist rejects POST /api/agent/investigate with 403 and zero Sprite calls
+        adapter_empty = _FakeAdapter(ok_out)
+        svc_empty = AgentService(adapter=adapter_empty)
+        with self._env_enabled(), patch.dict(
+            os.environ, {"SPRITES_ALLOWED_REPOS": ""}, clear=False
+        ), patch.object(agent_api, "get_agent_service", return_value=svc_empty):
+            em_st, _, em_body = call_api(
+                "POST",
+                "/api/agent/investigate",
+                {"task": "investigate_repo", "owner": "test-user", "repo": "codelens-demo"},
+            )
+            self.assertEqual(em_st, 403)
+            self.assertEqual(em_body["detail"]["code"], "repository_allowlist_not_configured")
+            self.assertEqual(adapter_empty.calls, [])
+
+        # Missing SPRITES_ALLOWED_REPOS env var rejects both HTTP and _execute_agent_task()
+        env_no_allow = {k: v for k, v in os.environ.items() if k != "SPRITES_ALLOWED_REPOS"}
+        env_no_allow.update(
+            {
+                "SPRITES_ENABLED": "true",
+                "SPRITES_TOKEN": "fly_agent_test_secret_12345",
+                "SPRITES_NAME": "codelens-agent",
+            }
+        )
+        adapter_miss = _FakeAdapter(ok_out)
+        svc_miss = AgentService(adapter=adapter_miss)
+        with patch.dict(os.environ, env_no_allow, clear=True), patch.object(
+            agent_api, "get_agent_service", return_value=svc_miss
+        ):
+            ms_st, _, ms_body = call_api(
+                "POST",
+                "/api/agent/investigate",
+                {"task": "investigate_repo", "owner": "test-user", "repo": "codelens-demo"},
+            )
+            self.assertEqual(ms_st, 403)
+            self.assertEqual(ms_body["detail"]["code"], "repository_allowlist_not_configured")
+
+            with self.assertRaises(SpritesError) as exec_ctx:
+                svc_miss._execute_agent_task(
+                    {"task": "investigate_repo", "owner": "test-user", "repo": "codelens-demo"}
+                )
+            self.assertEqual(exec_ctx.exception.status_code, 403)
+            self.assertEqual(exec_ctx.exception.code, "repository_allowlist_not_configured")
+            self.assertEqual(adapter_miss.calls, [])
 
 
 if __name__ == "__main__":

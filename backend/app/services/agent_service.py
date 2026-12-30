@@ -138,6 +138,33 @@ def _validate_request_paths(request: AgentInvestigateRequest) -> None:
             )
 
 
+def _enforce_repo_allowlist(
+    owner: Any,
+    repo: Any,
+    allowed_repos: tuple[str, ...],
+) -> None:
+    """Fail closed unless `owner/repo` matches configured `SPRITES_ALLOWED_REPOS`."""
+    if not allowed_repos:
+        raise SpritesError(
+            "Repository allowlist (SPRITES_ALLOWED_REPOS) is not configured on the backend.",
+            code="repository_allowlist_not_configured",
+            status_code=403,
+        )
+    if not isinstance(owner, str) or not isinstance(repo, str):
+        raise SpritesError(
+            "Requested repository is not in the approved SPRITES_ALLOWED_REPOS allowlist.",
+            code="repository_not_allowed",
+            status_code=403,
+        )
+    key = f"{owner.strip().lower()}/{repo.strip().lower()}"
+    if key not in allowed_repos:
+        raise SpritesError(
+            "Requested repository is not in the approved SPRITES_ALLOWED_REPOS allowlist.",
+            code="repository_not_allowed",
+            status_code=403,
+        )
+
+
 class AgentService:
     """Single-flight orchestrator for the CodeLens static-analysis Sprite agent."""
 
@@ -158,7 +185,14 @@ class AgentService:
             return self._busy
 
     def _require_sprites_ready(self):
-        cfg = get_sprites_runtime_config()
+        try:
+            cfg = get_sprites_runtime_config()
+        except ValueError as exc:
+            raise SpritesError(
+                str(exc),
+                code="invalid_sprites_config",
+                status_code=500,
+            ) from exc
         if not cfg.enabled:
             raise SpritesUnavailableError(
                 "Sprites static-analysis agent is disabled (SPRITES_ENABLED=false).",
@@ -202,6 +236,12 @@ class AgentService:
         task_dict: dict[str, Any],
     ) -> tuple[str, RepoInvestigationResult]:
         cfg = self._require_sprites_ready()
+        if task_dict.get("task") != "discover_connectors":
+            _enforce_repo_allowlist(
+                task_dict.get("owner"),
+                task_dict.get("repo"),
+                cfg.allowed_repos,
+            )
         if not self._job_semaphore.acquire(blocking=False):
             raise SpritesError(
                 "Another static-analysis investigation is currently running. "
@@ -321,6 +361,8 @@ class AgentService:
 
     def investigate(self, request: AgentInvestigateRequest) -> AgentInvestigateResponse:
         _validate_request_paths(request)
+        cfg = self._require_sprites_ready()
+        _enforce_repo_allowlist(request.owner, request.repo, cfg.allowed_repos)
         task_payload: dict[str, Any] = {
             "task": request.task,
             "owner": request.owner,

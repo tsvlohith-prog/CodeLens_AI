@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import re
 from urllib.parse import urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -133,6 +134,37 @@ def _validate_https_base_url(raw: str | None, default: str) -> str:
     return candidate
 
 
+_ALLOWED_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,100}$")
+
+
+def _parse_allowed_repos(raw: str | None) -> tuple[str, ...]:
+    """Parse strict comma-separated `owner/repo` entries (fail-closed on bad input)."""
+    if raw is None or not raw.strip():
+        return ()
+    entries: set[str] = set()
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        parts = cleaned.split("/")
+        if len(parts) != 2:
+            raise ValueError(
+                "SPRITES_ALLOWED_REPOS entries must use exact 'owner/repo' format."
+            )
+        owner, repo = parts[0].strip(), parts[1].strip()
+        for seg in (owner, repo):
+            if (
+                seg in ("", ".", "..")
+                or ".." in seg
+                or not _ALLOWED_REPO_SEGMENT_RE.match(seg)
+            ):
+                raise ValueError(
+                    "SPRITES_ALLOWED_REPOS contains an invalid owner or repository name."
+                )
+        entries.add(f"{owner.lower()}/{repo.lower()}")
+    return tuple(sorted(entries))
+
+
 @dataclass(frozen=True)
 class SpritesRuntimeConfig:
     """Backend-only Fly.io Sprites 2 configuration read dynamically from env.
@@ -154,12 +186,13 @@ class SpritesRuntimeConfig:
     max_response_bytes: int = 524_288
     max_output_bytes: int = 32_768
     max_upload_bytes: int = 65_536
+    allowed_repos: tuple[str, ...] = ()
 
     @property
     def token_configured(self) -> bool:
         return bool(self._token)
 
-    def public_summary(self) -> dict[str, str | int | float | bool | None]:
+    def public_summary(self) -> dict[str, str | int | float | bool | list[str] | None]:
         """Return safe non-secret diagnostics (never includes `_token`)."""
         return {
             "provider": "fly_sprites_2",
@@ -174,6 +207,7 @@ class SpritesRuntimeConfig:
             "max_response_bytes": self.max_response_bytes,
             "max_output_bytes": self.max_output_bytes,
             "max_upload_bytes": self.max_upload_bytes,
+            "allowed_repos": list(self.allowed_repos),
         }
 
 
@@ -184,6 +218,7 @@ def get_sprites_runtime_config() -> SpritesRuntimeConfig:
     sprite_name = os.getenv("SPRITES_NAME", "").strip() or None
     token = os.getenv("SPRITES_TOKEN", "").strip() or None
     agent_path = os.getenv("SPRITES_AGENT_PATH", "").strip() or DEFAULT_SPRITES_AGENT_PATH
+    allowed_repos = _parse_allowed_repos(os.getenv("SPRITES_ALLOWED_REPOS"))
 
     return SpritesRuntimeConfig(
         api_base_url=api_base_url,
@@ -216,4 +251,5 @@ def get_sprites_runtime_config() -> SpritesRuntimeConfig:
             minimum=1_024,
             maximum=16_777_216,
         ),
+        allowed_repos=allowed_repos,
     )

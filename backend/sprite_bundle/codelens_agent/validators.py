@@ -54,6 +54,29 @@ def validate_repo_segment(value: Any, label: str) -> str:
     return cleaned
 
 
+def validate_repo_allowlist(
+    owner: str,
+    repo: str,
+    allowed_repos: tuple[str, ...] | list[str] | frozenset[str] | None,
+) -> None:
+    """Enforce exact `owner/repo` allowlist (fail-closed if missing or empty)."""
+    if not allowed_repos:
+        raise ValidationError("Repository allowlist is not configured.")
+    normalized_set: set[str] = set()
+    for entry in allowed_repos:
+        if not isinstance(entry, str):
+            raise ValidationError("Allowlist contains a non-string entry.")
+        parts = entry.strip().split("/")
+        if len(parts) != 2:
+            raise ValidationError("Allowlist entries must use exact 'owner/repo' format.")
+        allow_owner = validate_repo_segment(parts[0], "owner").lower()
+        allow_repo = validate_repo_segment(parts[1], "repo").lower()
+        normalized_set.add(f"{allow_owner}/{allow_repo}")
+    target = f"{owner.strip().lower()}/{repo.strip().lower()}"
+    if target not in normalized_set:
+        raise ValidationError("Repository is not in the approved allowlist.")
+
+
 def validate_ref(value: Any) -> str | None:
     if value is None:
         return None

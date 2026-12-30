@@ -47,12 +47,16 @@ from codelens_agent.validators import (  # noqa: E402
     ValidationError,
     detect_prompt_injection_markers,
     sanitize_untrusted_text,
+    validate_repo_allowlist,
+    validate_repo_segment,
     validate_task_envelope,
 )
 
 GatewayTransport = Callable[[str, float, int], tuple[int, bytes]]
 
 _JOB_DIR_PREFIX = Path("/tmp/codelens_jobs")
+_ALLOWED_REPOS_PATH = Path(__file__).parent / "allowed_repos.json"
+_MAX_ALLOWLIST_BYTES = 8_192
 _HEX_JOB_RE = re.compile(r"^[a-f0-9]{8,64}$")
 _MAX_GATEWAY_JSON_BYTES = 524_288
 _SCHEMELESS_GATEWAY_RE = re.compile(
@@ -114,7 +118,14 @@ def _gateway_get_json(
     transport: GatewayTransport,
     deadline: float,
     max_bytes: int = _MAX_GATEWAY_JSON_BYTES,
+    allowed_prefix: str | None = None,
 ) -> dict[str, Any]:
+    if allowed_prefix is not None and not (
+        url == allowed_prefix
+        or url.startswith(f"{allowed_prefix}/")
+        or url.startswith(f"{allowed_prefix}?")
+    ):
+        raise RuntimeError("Blocked gateway request outside approved repository scope.")
     remaining = deadline - time.monotonic()
     if remaining <= 0.1:
         raise TimeoutError("Agent runtime deadline exceeded.")
@@ -202,6 +213,7 @@ def run_task_dict(
     connector_runner: CommandRunner | None = None,
     gateway_transport: GatewayTransport | None = None,
     max_runtime_sec: float = MAX_RUNTIME_SEC,
+    allowed_repos: tuple[str, ...] | list[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Validate and execute a single bounded static-analysis agent task."""
     deadline = time.monotonic() + min(max(1.0, max_runtime_sec), MAX_RUNTIME_SEC)
@@ -237,6 +249,36 @@ def run_task_dict(
         }
 
     task = task_cfg["task"]
+    if task != "discover_connectors":
+        try:
+            validate_repo_allowlist(task_cfg["owner"], task_cfg["repo"], allowed_repos)
+        except ValidationError as exc:
+            return {
+                "ok": False,
+                "task": task,
+                "static_analysis_only": True,
+                "executed_repo_code": False,
+                "connector_configured": False,
+                "discovery_available": False,
+                "partial_discovery": False,
+                "discovery_truncated": False,
+                "discovery_reason_code": None,
+                "connectors": [],
+                "available_providers": [],
+                "owner": task_cfg["owner"],
+                "repo": task_cfg["repo"],
+                "ref": task_cfg["ref"],
+                "default_branch": None,
+                "description": None,
+                "tree_preview": [],
+                "tree_truncated": False,
+                "files_analyzed": [],
+                "readme_injection_flags": [],
+                "truncated": False,
+                "warnings": [],
+                "error": sanitize_untrusted_text(str(exc), 200),
+            }
+
     discovery = discover_connectors(runner=connector_runner)
     if task == "discover_connectors":
         out = _base_response(task, ok=discovery.discovery_available, discovery=discovery)
@@ -260,12 +302,14 @@ def run_task_dict(
     gw_base = discovery.github_handle.gateway_base_url
     owner_seg = quote(task_cfg["owner"], safe="")
     repo_seg = quote(task_cfg["repo"], safe="")
+    allowed_repo_prefix = f"{gw_base}/repos/{owner_seg}/{repo_seg}"
 
     try:
         repo_meta = _gateway_get_json(
-            f"{gw_base}/repos/{owner_seg}/{repo_seg}",
+            allowed_repo_prefix,
             transport=transport,
             deadline=deadline,
+            allowed_prefix=allowed_repo_prefix,
         )
         default_branch = repo_meta.get("default_branch")
         if isinstance(default_branch, str) and default_branch.strip():
@@ -284,9 +328,10 @@ def run_task_dict(
             path_seg = quote(rel_path, safe="/")
             query = urlencode({"ref": active_ref})
             file_json = _gateway_get_json(
-                f"{gw_base}/repos/{owner_seg}/{repo_seg}/contents/{path_seg}?{query}",
+                f"{allowed_repo_prefix}/contents/{path_seg}?{query}",
                 transport=transport,
                 deadline=deadline,
+                allowed_prefix=allowed_repo_prefix,
             )
             content, was_clipped = _decode_github_file(file_json, max_bytes=MAX_FILE_BYTES)
             if was_clipped:
@@ -307,9 +352,10 @@ def run_task_dict(
 
         # investigate_repo
         tree_json = _gateway_get_json(
-            f"{gw_base}/repos/{owner_seg}/{repo_seg}/git/trees/{ref_seg}?recursive=1",
+            f"{allowed_repo_prefix}/git/trees/{ref_seg}?recursive=1",
             transport=transport,
             deadline=deadline,
+            allowed_prefix=allowed_repo_prefix,
         )
         raw_tree = tree_json.get("tree")
         if tree_json.get("truncated"):
@@ -341,10 +387,11 @@ def run_task_dict(
             try:
                 r_seg = quote(readme_path, safe="/")
                 r_json = _gateway_get_json(
-                    f"{gw_base}/repos/{owner_seg}/{repo_seg}/contents/{r_seg}?{urlencode({'ref': active_ref})}",
+                    f"{allowed_repo_prefix}/contents/{r_seg}?{urlencode({'ref': active_ref})}",
                     transport=transport,
                     deadline=deadline,
                     max_bytes=131_072,
+                    allowed_prefix=allowed_repo_prefix,
                 )
                 r_text, _ = _decode_github_file(r_json, max_bytes=32_768)
                 if r_text:
@@ -362,9 +409,10 @@ def run_task_dict(
                 break
             p_seg = quote(rel_path, safe="/")
             file_json = _gateway_get_json(
-                f"{gw_base}/repos/{owner_seg}/{repo_seg}/contents/{p_seg}?{urlencode({'ref': active_ref})}",
+                f"{allowed_repo_prefix}/contents/{p_seg}?{urlencode({'ref': active_ref})}",
                 transport=transport,
                 deadline=deadline,
+                allowed_prefix=allowed_repo_prefix,
             )
             content, was_clipped = _decode_github_file(file_json, max_bytes=MAX_FILE_BYTES)
             if content is None:
@@ -534,6 +582,78 @@ def _safe_cleanup_task_file(task_path: Path) -> None:
         return
 
 
+def _load_trusted_allowed_repos(
+    allowlist_path: Path | None = None,
+) -> tuple[str, ...]:
+    """Load optional agent-side `allowed_repos.json` safely (missing -> empty tuple)."""
+    target = _ALLOWED_REPOS_PATH if allowlist_path is None else allowlist_path
+    if not target.is_absolute() or ".." in target.parts:
+        raise ValidationError("Invalid allowlist configuration path.")
+    try:
+        parent_st = os.lstat(target.parent)
+    except OSError as exc:
+        raise ValidationError("Allowlist directory is inaccessible.") from exc
+    if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+        raise ValidationError("Allowlist directory is symlinked or invalid.")
+
+    try:
+        lst = os.lstat(target)
+    except FileNotFoundError:
+        return ()
+    except OSError as exc:
+        raise ValidationError("Unable to inspect allowlist configuration.") from exc
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise ValidationError("Allowlist configuration must be a regular non-symlink file.")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        raise ValidationError("Unable to open allowlist configuration safely.") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValidationError("Allowlist configuration is not a regular file.")
+        if (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino):
+            raise ValidationError("Allowlist configuration changed during validation.")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _MAX_ALLOWLIST_BYTES:
+            chunk = os.read(fd, min(4_096, _MAX_ALLOWLIST_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > _MAX_ALLOWLIST_BYTES:
+            raise ValidationError("Allowlist configuration exceeded allowed byte size.")
+    finally:
+        os.close(fd)
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValidationError("Allowlist configuration is malformed JSON.") from exc
+
+    if not isinstance(parsed, dict) or set(parsed.keys()) != {"allowed_repos"}:
+        raise ValidationError("Allowlist configuration has an invalid schema.")
+    raw_entries = parsed["allowed_repos"]
+    if not isinstance(raw_entries, list):
+        raise ValidationError("Allowlist 'allowed_repos' must be a list.")
+
+    normalized: set[str] = set()
+    for entry in raw_entries:
+        if not isinstance(entry, str):
+            raise ValidationError("Allowlist contains a non-string entry.")
+        parts = entry.strip().split("/")
+        if len(parts) != 2:
+            raise ValidationError("Allowlist entries must use exact 'owner/repo' format.")
+        owner = validate_repo_segment(parts[0], "owner").lower()
+        repo = validate_repo_segment(parts[1], "repo").lower()
+        normalized.add(f"{owner}/{repo}")
+    return tuple(sorted(normalized))
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 1:
@@ -544,7 +664,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         raw_bytes = _safe_read_task_file(task_path)
         raw_task = json.loads(raw_bytes.decode("utf-8"))
-        result = run_task_dict(raw_task)
+        trusted_allowlist = _load_trusted_allowed_repos()
+        result = run_task_dict(raw_task, allowed_repos=trusted_allowlist)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
         result = {
             "ok": False,
