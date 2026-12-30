@@ -6,7 +6,7 @@ Usage inside the Sprite:
 Guarantees:
 - Uses only Python standard library.
 - Performs read-only GitHub GET requests strictly via the dynamically discovered
-  connector gateway (`sprite-env connectors list --json`).
+  connector gateway (`sprite-env connectors list`).
 - Never executes, imports, or installs repository code/scripts/dependencies.
 - Never emits connector gateway URLs or credentials to stdout.
 - Safely deletes only its validated `task.json` file (no `rm -rf` / shell).
@@ -176,6 +176,9 @@ def _base_response(task: str, *, ok: bool, discovery: DiscoveryResult) -> dict[s
         "executed_repo_code": False,
         "connector_configured": summary["connector_configured"],
         "discovery_available": summary["discovery_available"],
+        "partial_discovery": summary["partial_discovery"],
+        "discovery_truncated": summary["discovery_truncated"],
+        "discovery_reason_code": summary["reason_code"],
         "connectors": summary["connectors"],
         "available_providers": summary["available_providers"],
         "owner": None,
@@ -214,6 +217,9 @@ def run_task_dict(
             "executed_repo_code": False,
             "connector_configured": False,
             "discovery_available": False,
+            "partial_discovery": False,
+            "discovery_truncated": False,
+            "discovery_reason_code": None,
             "connectors": [],
             "available_providers": [],
             "owner": None,
@@ -234,8 +240,12 @@ def run_task_dict(
     discovery = discover_connectors(runner=connector_runner)
     if task == "discover_connectors":
         out = _base_response(task, ok=discovery.discovery_available, discovery=discovery)
+        if discovery.truncated:
+            out["truncated"] = True
         if discovery.diagnostic:
             out["warnings"].append(discovery.diagnostic)
+            if not discovery.discovery_available:
+                out["error"] = discovery.diagnostic
         return _enforce_output_budget(out)
 
     out = _base_response(task, ok=False, discovery=discovery)
@@ -431,6 +441,13 @@ def _enforce_output_budget(payload: dict[str, Any]) -> dict[str, Any]:
         "executed_repo_code": False,
         "connector_configured": bool(payload.get("connector_configured", False)),
         "discovery_available": bool(payload.get("discovery_available", False)),
+        "partial_discovery": bool(payload.get("partial_discovery", False)),
+        "discovery_truncated": bool(payload.get("discovery_truncated", False)),
+        "discovery_reason_code": (
+            payload["discovery_reason_code"][:48]
+            if isinstance(payload.get("discovery_reason_code"), str)
+            else None
+        ),
         "connectors": [],
         "available_providers": [],
         "owner": None,
@@ -536,6 +553,9 @@ def main(argv: list[str] | None = None) -> int:
             "executed_repo_code": False,
             "connector_configured": False,
             "discovery_available": False,
+            "partial_discovery": False,
+            "discovery_truncated": False,
+            "discovery_reason_code": None,
             "connectors": [],
             "available_providers": [],
             "error": sanitize_untrusted_text(str(exc), 200),

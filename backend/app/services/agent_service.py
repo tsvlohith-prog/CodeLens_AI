@@ -278,19 +278,41 @@ class AgentService:
     def list_connectors(self) -> AgentConnectorsResponse:
         _job_id, result = self._execute_agent_task({"task": "discover_connectors"})
         if not result.discovery_available:
+            if result.partial_discovery:
+                return AgentConnectorsResponse(
+                    discovery_available=False,
+                    connector_configured=False,
+                    partial_discovery=True,
+                    discovery_truncated=result.discovery_truncated,
+                    reason_code=result.discovery_reason_code,
+                    connectors=result.connectors,
+                    available_providers=result.available_providers,
+                    warnings=result.warnings,
+                    message=(
+                        result.error
+                        or "Connector discovery output was truncated or incomplete; results are not complete."
+                    ),
+                )
             raise SpritesUnavailableError(
                 result.error
                 or "Connector discovery is unavailable on the configured Sprite.",
                 code="connector_discovery_unavailable",
             )
-        msg = (
-            "GitHub connector is authorized for this Sprite."
-            if result.connector_configured
-            else "No authorized GitHub connector was found for this Sprite."
-        )
+        if result.partial_discovery:
+            msg = (
+                "Connector discovery was partial; catalog limits or unexpected "
+                "fields prevented complete verification."
+            )
+        elif result.connector_configured:
+            msg = "GitHub connector is authorized for this Sprite."
+        else:
+            msg = "No authorized GitHub connector was found for this Sprite."
         return AgentConnectorsResponse(
             discovery_available=result.discovery_available,
             connector_configured=result.connector_configured,
+            partial_discovery=result.partial_discovery,
+            discovery_truncated=result.discovery_truncated,
+            reason_code=result.discovery_reason_code,
             connectors=result.connectors,
             available_providers=result.available_providers,
             warnings=result.warnings,

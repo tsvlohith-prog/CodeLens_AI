@@ -29,6 +29,10 @@ from codelens_agent.agent import (  # noqa: E402
     run_task_dict,
 )
 from codelens_agent.connector_discovery import (  # noqa: E402
+    DISCOVERY_ARGV,
+    MAX_AVAILABLE_SCAN,
+    MAX_DISCOVERY_BYTES,
+    _default_command_runner,
     discover_connectors,
     validate_discovered_gateway_url,
 )
@@ -304,6 +308,222 @@ class SpriteAgentBundleTests(unittest.TestCase):
         )
         self.assertTrue(invalid_gw.discovery_available)
         self.assertFalse(invalid_gw.github_configured)
+
+    def test_connector_discovery_phase_7_4_8_live_compatibility(self) -> None:
+        # 1. Exact argv matches live `sprite-env` CLI (no --json or --help)
+        captured_argv: list[list[str]] = []
+
+        def recording_runner(payload_str: str):
+            def _run(argv: list[str], timeout: float):
+                captured_argv.append(list(argv))
+                return (0, payload_str, "")
+            return _run
+
+        # 2. Complete JSON modeled on observed Phase 7.4.7 response (no configured connections)
+        live_github_entry = {
+            "provider": "github",
+            "auth_kind": "oauth",
+            "default_scopes": ["repo", "read:org"],
+            "upstream_host": "api.github.com",
+            "setup_url": "https://fly.io/dashboard/org/connectors/setup/github",
+            "description": "Connect GitHub repositories.",
+            "access_token": "gho_MustNeverAppearInSummary12345",
+        }
+        live_like = json.dumps({"available": [live_github_entry]})
+        res_live = discover_connectors(runner=recording_runner(live_like))
+        self.assertEqual(DISCOVERY_ARGV, ["sprite-env", "connectors", "list"])
+        self.assertEqual(captured_argv, [["sprite-env", "connectors", "list"]])
+        self.assertTrue(res_live.discovery_available)
+        self.assertFalse(res_live.github_configured)
+        self.assertFalse(res_live.partial_discovery)
+        self.assertFalse(res_live.truncated)
+        self.assertEqual(res_live.reason_code, "no_github_connection")
+        self.assertEqual(res_live.connectors, [])
+        self.assertEqual(res_live.available_providers, ["github"])
+        live_pub = json.dumps(res_live.public_summary())
+        for secret in (
+            "setup_url",
+            "fly.io/dashboard",
+            "default_scopes",
+            "read:org",
+            "api.github.com",
+            "auth_kind",
+            "gho_MustNeverAppearInSummary12345",
+        ):
+            self.assertNotIn(secret, live_pub)
+
+        # 3. Oversized valid catalog (> 65,536 bytes, github past index 50) parses cleanly into tiny summary
+        filler_entries = [
+            {
+                "provider": f"provider-{i:03d}",
+                "auth_kind": "oauth",
+                "default_scopes": ["read"],
+                "setup_url": f"https://fly.io/dashboard/setup/provider-{i:03d}",
+                "description": "D" * 1_100,
+            }
+            for i in range(85)
+        ]
+        filler_entries.append(live_github_entry)
+        oversized_valid = json.dumps({"available": filler_entries})
+        self.assertGreater(len(oversized_valid.encode("utf-8")), 65_536)
+        self.assertLess(len(oversized_valid.encode("utf-8")), MAX_DISCOVERY_BYTES)
+        res_big = discover_connectors(runner=recording_runner(oversized_valid))
+        self.assertTrue(res_big.discovery_available)
+        self.assertFalse(res_big.github_configured)
+        self.assertFalse(res_big.partial_discovery)
+        self.assertFalse(res_big.truncated)
+        self.assertIn("github", res_big.available_providers)
+        self.assertEqual(len(res_big.available_providers), 86)
+        self.assertLess(len(json.dumps(res_big.public_summary()).encode("utf-8")), 4_096)
+        self.assertNotIn("fly.io/dashboard", json.dumps(res_big.public_summary()))
+
+        # 4. Mid-JSON truncation (reproducing Phase 7.4.7 65,536-byte cut) is never silently parsed
+        cut_json = oversized_valid[:65_536]
+        res_cut = discover_connectors(runner=recording_runner(cut_json))
+        self.assertFalse(res_cut.discovery_available)
+        self.assertFalse(res_cut.github_configured)
+        self.assertTrue(res_cut.partial_discovery)
+        self.assertTrue(res_cut.truncated)
+        self.assertEqual(res_cut.reason_code, "truncated_json")
+        self.assertEqual(res_cut.available_providers, [])
+        self.assertEqual(res_cut.connectors, [])
+
+        # Unclosed JSON object / trailing comma also classified as truncated_json
+        res_unclosed = discover_connectors(runner=recording_runner('{"available": [{"provider": "github"}'))
+        self.assertTrue(res_unclosed.partial_discovery)
+        self.assertTrue(res_unclosed.truncated)
+        self.assertEqual(res_unclosed.reason_code, "truncated_json")
+
+        # 5. Runner-reported overflow (4-tuple) and > MAX_DISCOVERY_BYTES string (3-tuple)
+        res_runner_trunc = discover_connectors(
+            runner=lambda a, t: (-9, '{"available": []}', "", True)
+        )
+        self.assertFalse(res_runner_trunc.discovery_available)
+        self.assertTrue(res_runner_trunc.partial_discovery)
+        self.assertTrue(res_runner_trunc.truncated)
+        self.assertEqual(res_runner_trunc.reason_code, "output_truncated")
+
+        res_over_max = discover_connectors(
+            runner=lambda a, t: (0, "{" + (" " * (MAX_DISCOVERY_BYTES + 10)) + "}", "")
+        )
+        self.assertFalse(res_over_max.discovery_available)
+        self.assertTrue(res_over_max.partial_discovery)
+        self.assertTrue(res_over_max.truncated)
+        self.assertEqual(res_over_max.reason_code, "output_truncated")
+
+        # 6. Bounded subprocess reader flags real oversized stdout cleanly
+        rc, out_txt, _err_txt, was_trunc = _default_command_runner(
+            [sys.executable, "-c", f"import sys; sys.stdout.write('A' * {MAX_DISCOVERY_BYTES + 16_384})"],
+            5.0,
+        )
+        self.assertTrue(was_trunc)
+        self.assertLessEqual(len(out_txt.encode("utf-8")), MAX_DISCOVERY_BYTES)
+        self.assertIsInstance(rc, int)
+
+        # 7. Missing `available` field with configured connection
+        gw_url = "https://gw-node.internal-mesh/v1/gateway/github/conn-11223344"
+        no_avail = json.dumps(
+            {
+                "connections": [
+                    {
+                        "id": "conn-11223344",
+                        "provider": "github",
+                        "gateway_base_url": gw_url,
+                        "client_secret": "shh_secret",
+                    }
+                ]
+            }
+        )
+        res_no_avail = discover_connectors(runner=recording_runner(no_avail))
+        self.assertTrue(res_no_avail.discovery_available)
+        self.assertTrue(res_no_avail.github_configured)
+        self.assertFalse(res_no_avail.partial_discovery)
+        self.assertEqual(res_no_avail.available_providers, [])
+        self.assertEqual(len(res_no_avail.connectors), 1)
+        self.assertNotIn(gw_url, json.dumps(res_no_avail.public_summary()))
+        self.assertNotIn("shh_secret", json.dumps(res_no_avail.public_summary()))
+
+        # 8. Separation of available vs configured vs restricted + drops malformed/URL provider names
+        separated = json.dumps(
+            {
+                "connections": [
+                    {
+                        "id": "conn-linear-1",
+                        "provider": "linear",
+                        "gateway_base_url": "https://gw-node.internal-mesh/v1/gateway/linear/conn-linear-1",
+                    }
+                ],
+                "restricted": [
+                    {
+                        "id": "conn-gh-denied",
+                        "provider": "github",
+                        "manage_url": "https://fly.io/dashboard/manage-denied",
+                    }
+                ],
+                "available": [
+                    live_github_entry,
+                    {"provider": "linear"},
+                    {"provider": "https://evil.test/v1/gateway/github/fake"},
+                    {"provider": "slack"},
+                ],
+            }
+        )
+        res_sep = discover_connectors(runner=recording_runner(separated))
+        self.assertTrue(res_sep.discovery_available)
+        self.assertFalse(res_sep.github_configured)
+        self.assertEqual(res_sep.reason_code, "github_restricted")
+        self.assertEqual(res_sep.available_providers, ["github", "linear", "slack"])
+        self.assertEqual(
+            [(c.provider, c.status, c.allowed_for_sprite) for c in res_sep.connectors],
+            [("linear", "connected", True), ("github", "restricted", False)],
+        )
+        sep_pub = json.dumps(res_sep.public_summary())
+        self.assertNotIn("evil.test", sep_pub)
+        self.assertNotIn("manage-denied", sep_pub)
+        self.assertNotIn("gw-node.internal-mesh", sep_pub)
+
+        # 9. Malformed JSON & non-object root are NOT misclassified as truncation
+        for bad_raw, expected_code in (
+            ("{bad", "malformed_json"),
+            ("not json at all", "malformed_json"),
+            ('["github"]', "invalid_root"),
+        ):
+            res_bad = discover_connectors(runner=recording_runner(bad_raw))
+            self.assertFalse(res_bad.discovery_available)
+            self.assertFalse(res_bad.partial_discovery)
+            self.assertFalse(res_bad.truncated)
+            self.assertEqual(res_bad.reason_code, expected_code)
+
+        # 10. Catalog exceeding MAX_AVAILABLE_SCAN and non-list field mark partial_discovery
+        too_many = json.dumps(
+            {"available": [{"provider": f"p-{i}"} for i in range(MAX_AVAILABLE_SCAN + 5)]}
+        )
+        res_many = discover_connectors(runner=recording_runner(too_many))
+        self.assertTrue(res_many.discovery_available)
+        self.assertTrue(res_many.partial_discovery)
+        self.assertTrue(res_many.truncated)
+        self.assertEqual(res_many.reason_code, "catalog_limit_reached")
+        self.assertEqual(len(res_many.available_providers), MAX_AVAILABLE_SCAN)
+
+        bad_types = json.dumps({"connections": "oops", "available": {"github": True}})
+        res_types = discover_connectors(runner=recording_runner(bad_types))
+        self.assertTrue(res_types.discovery_available)
+        self.assertTrue(res_types.partial_discovery)
+        self.assertFalse(res_types.github_configured)
+        self.assertEqual(res_types.reason_code, "invalid_connections_field")
+
+        # 11. End-to-end discover_connectors task exposes partial-discovery fields
+        task_trunc = run_task_dict(
+            {"task": "discover_connectors"},
+            connector_runner=recording_runner(cut_json),
+        )
+        self.assertFalse(task_trunc["ok"])
+        self.assertFalse(task_trunc["discovery_available"])
+        self.assertTrue(task_trunc["partial_discovery"])
+        self.assertTrue(task_trunc["discovery_truncated"])
+        self.assertTrue(task_trunc["truncated"])
+        self.assertEqual(task_trunc["discovery_reason_code"], "truncated_json")
+        self.assertIsNotNone(task_trunc["error"])
 
     def test_full_agent_investigation_limits_injection_and_secret_scrub(self) -> None:
         gw_url = "https://gw-mesh.internal-svc/v1/gateway/github/conn-99887766"
@@ -640,6 +860,87 @@ class AgentApiAndServiceTests(unittest.TestCase):
                 s3.investigate(agent_api.AgentInvestigateRequest(owner="acme", repo="demo"))
         self.assertEqual(a3.cancelled, [])
         self.assertFalse(s3.get_status().busy)
+
+    def test_list_connectors_surfaces_structured_partial_discovery(self) -> None:
+        truncated_agent_out = {
+            "ok": False,
+            "task": "discover_connectors",
+            "static_analysis_only": True,
+            "executed_repo_code": False,
+            "connector_configured": False,
+            "discovery_available": False,
+            "partial_discovery": True,
+            "discovery_truncated": True,
+            "discovery_reason_code": "truncated_json",
+            "connectors": [],
+            "available_providers": [],
+            "owner": None,
+            "repo": None,
+            "ref": None,
+            "default_branch": None,
+            "description": None,
+            "tree_preview": [],
+            "tree_truncated": False,
+            "files_analyzed": [],
+            "readme_injection_flags": [],
+            "truncated": True,
+            "warnings": ["Connector discovery output was truncated before valid JSON completed; partial catalog was not parsed."],
+            "error": "Connector discovery output was truncated before valid JSON completed; partial catalog was not parsed.",
+        }
+        svc_trunc = AgentService(adapter=_FakeAdapter(truncated_agent_out))
+        with self._env_enabled(), patch.object(agent_api, "get_agent_service", return_value=svc_trunc):
+            status, headers, data = call_api("GET", "/api/agent/connectors")
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("cache-control"), "no-store")
+            self.assertFalse(data["discovery_available"])
+            self.assertFalse(data["connector_configured"])
+            self.assertTrue(data["partial_discovery"])
+            self.assertTrue(data["discovery_truncated"])
+            self.assertEqual(data["reason_code"], "truncated_json")
+
+            # Investigation still refuses with 503 when discovery was truncated
+            inv_status, _, _ = call_api(
+                "POST",
+                "/api/agent/investigate",
+                {"task": "investigate_repo", "owner": "acme", "repo": "demo"},
+            )
+            self.assertEqual(inv_status, 503)
+
+        # Partial discovery where JSON parsed but catalog exceeded scan limit
+        partial_ok_out = {
+            **truncated_agent_out,
+            "ok": True,
+            "discovery_available": True,
+            "partial_discovery": True,
+            "discovery_truncated": True,
+            "discovery_reason_code": "catalog_limit_reached",
+            "available_providers": ["github"],
+            "error": None,
+        }
+        svc_partial_ok = AgentService(adapter=_FakeAdapter(partial_ok_out))
+        with self._env_enabled(), patch.object(agent_api, "get_agent_service", return_value=svc_partial_ok):
+            status2, _, data2 = call_api("GET", "/api/agent/connectors")
+            self.assertEqual(status2, 200)
+            self.assertTrue(data2["discovery_available"])
+            self.assertFalse(data2["connector_configured"])
+            self.assertTrue(data2["partial_discovery"])
+            self.assertTrue(data2["discovery_truncated"])
+            self.assertEqual(data2["reason_code"], "catalog_limit_reached")
+            self.assertIn("partial", data2["message"].lower())
+
+        # Non-partial discovery failure still raises 503
+        unavailable_out = {
+            **truncated_agent_out,
+            "partial_discovery": False,
+            "discovery_truncated": False,
+            "discovery_reason_code": "cli_unavailable",
+            "truncated": False,
+            "error": "sprite-env CLI is not available in this environment.",
+        }
+        svc_unavail = AgentService(adapter=_FakeAdapter(unavailable_out))
+        with self._env_enabled(), patch.object(agent_api, "get_agent_service", return_value=svc_unavail):
+            status3, _, _ = call_api("GET", "/api/agent/connectors")
+            self.assertEqual(status3, 503)
 
 
 if __name__ == "__main__":

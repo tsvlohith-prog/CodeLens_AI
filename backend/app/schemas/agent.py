@@ -51,6 +51,9 @@ class AgentConnectorsResponse(BaseModel):
 
     discovery_available: bool
     connector_configured: bool
+    partial_discovery: bool = False
+    discovery_truncated: bool = False
+    reason_code: str | None = None
     connectors: list[ConnectorSummary] = Field(default_factory=list)
     available_providers: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -126,6 +129,9 @@ class RepoInvestigationResult(BaseModel):
     executed_repo_code: Literal[False]
     connector_configured: bool
     discovery_available: bool
+    partial_discovery: bool = False
+    discovery_truncated: bool = False
+    discovery_reason_code: str | None = None
     connectors: list[ConnectorSummary] = Field(default_factory=list)
     available_providers: list[str] = Field(default_factory=list)
     owner: str | None = None

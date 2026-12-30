@@ -1,40 +1,160 @@
-"""Dynamic Sprites connector discovery using `sprite-env connectors list --json`.
+"""Dynamic Sprites connector discovery using `sprite-env connectors list`.
 
 Rules:
+- Uses argv `["sprite-env", "connectors", "list"]` with `shell=False` (the live
+  CLI rejects flags such as `--json` and `--help`).
+- Bounds local stdout capture inside the Sprite VM (`MAX_DISCOVERY_BYTES`) and
+  kills/flags overflowing output explicitly instead of silently parsing
+  clipped JSON.
 - Never hardcodes `sprite.internal` or any guessed gateway URL.
 - Validates discovered `gateway_base_url` shape strictly (no userinfo, query,
   fragment, IP literal, or localhost; must include `/v1/gateway/`).
 - Keeps `gateway_base_url` strictly inside `InternalConnectorHandle` (`repr=False`);
-  `public_summary()` never exposes gateway URLs, manage URLs, or setup URLs.
+  `public_summary()` never exposes gateway URLs, manage URLs, setup URLs,
+  descriptions, OAuth scopes, or credentials.
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import ipaddress
 import json
+import re
 import subprocess
+import threading
 from typing import Any
 from urllib.parse import urlparse
 
 from codelens_agent.validators import sanitize_untrusted_text
 
-DISCOVERY_ARGV = ["sprite-env", "connectors", "list", "--json"]
+DISCOVERY_ARGV = ["sprite-env", "connectors", "list"]
 DISCOVERY_TIMEOUT_SEC = 5.0
-MAX_DISCOVERY_BYTES = 131_072
+MAX_DISCOVERY_BYTES = 524_288
+MAX_STDERR_BYTES = 2_048
+MAX_CONNECTIONS_SCAN = 50
+MAX_RESTRICTED_SCAN = 50
+MAX_AVAILABLE_SCAN = 500
+_SAFE_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9._\-]{0,47}$")
 
-CommandRunner = Callable[[list[str], float], tuple[int, str, str]]
+CommandRunnerResult = tuple[int, str, str] | tuple[int, str, str, bool]
+CommandRunner = Callable[[list[str], float], CommandRunnerResult]
 
 
-def _default_command_runner(argv: list[str], timeout_sec: float) -> tuple[int, str, str]:
-    completed = subprocess.run(
+def _read_bounded_stream(
+    stream: Any,
+    limit: int,
+    chunks: list[bytes],
+    *,
+    overflow_event: threading.Event | None = None,
+    proc: subprocess.Popen[bytes] | None = None,
+) -> None:
+    """Read raw bytes up to `limit` (+1 sentinel byte when detecting overflow)."""
+    if stream is None:
+        return
+    total = 0
+    max_keep = limit + 1 if overflow_event is not None else limit
+    try:
+        while True:
+            data = stream.read(8_192)
+            if not data:
+                break
+            if total < max_keep:
+                take = data[: max_keep - total]
+                chunks.append(take)
+                total += len(take)
+            if overflow_event is not None and total > limit:
+                overflow_event.set()
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                break
+    except OSError:
+        return
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _default_command_runner(
+    argv: list[str],
+    timeout_sec: float,
+) -> tuple[int, str, str, bool]:
+    """Run discovery with bounded byte capture and explicit overflow detection."""
+    proc = subprocess.Popen(
         argv,
         shell=False,
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec,
-        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
-    return completed.returncode, completed.stdout[:MAX_DISCOVERY_BYTES], completed.stderr[:2_048]
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    overflow_event = threading.Event()
+
+    stdout_thread = threading.Thread(
+        target=_read_bounded_stream,
+        args=(proc.stdout, MAX_DISCOVERY_BYTES, stdout_chunks),
+        kwargs={"overflow_event": overflow_event, "proc": proc},
+        daemon=True,
+    )
+    stderr_thread = threading.Thread(
+        target=_read_bounded_stream,
+        args=(proc.stderr, MAX_STDERR_BYTES, stderr_chunks),
+        daemon=True,
+    )
+    stdout_thread.start()
+    stderr_thread.start()
+
+    try:
+        exit_code = proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        stdout_thread.join(timeout=0.5)
+        stderr_thread.join(timeout=0.5)
+        raise
+
+    stdout_thread.join(timeout=1.0)
+    stderr_thread.join(timeout=1.0)
+
+    raw_stdout = b"".join(stdout_chunks)
+    raw_stderr = b"".join(stderr_chunks)
+    truncated = overflow_event.is_set() or len(raw_stdout) > MAX_DISCOVERY_BYTES
+    return (
+        exit_code,
+        raw_stdout[:MAX_DISCOVERY_BYTES].decode("utf-8", errors="replace"),
+        raw_stderr[:MAX_STDERR_BYTES].decode("utf-8", errors="replace"),
+        truncated,
+    )
+
+
+def _is_truncated_json_error(raw_text: str, exc: json.JSONDecodeError) -> bool:
+    """Distinguish likely mid-stream truncation from other malformed JSON."""
+    stripped = raw_text.lstrip()
+    if not stripped or stripped[0] not in ("{", "["):
+        return False
+    msg = exc.msg or ""
+    if "Unterminated string" in msg:
+        return True
+    rtrimmed_len = len(raw_text.rstrip())
+    return exc.pos >= max(0, rtrimmed_len - 1)
+
+
+def _normalize_available_provider(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    prov = raw.strip().lower()
+    if not prov or not _SAFE_PROVIDER_RE.match(prov):
+        return None
+    return sanitize_untrusted_text(prov, 48)
 
 
 def _mask_connection_id(conn_id: Any) -> str | None:
@@ -166,12 +286,18 @@ class DiscoveryResult:
     connectors: list[PublicConnectorInfo]
     available_providers: list[str]
     diagnostic: str | None
+    partial_discovery: bool = False
+    truncated: bool = False
+    reason_code: str | None = None
     github_handle: InternalConnectorHandle | None = field(default=None, repr=False)
 
     def public_summary(self) -> dict[str, Any]:
         return {
             "discovery_available": self.discovery_available,
             "connector_configured": self.github_configured,
+            "partial_discovery": self.partial_discovery,
+            "discovery_truncated": self.truncated,
+            "reason_code": self.reason_code,
             "connectors": [c.to_dict() for c in self.connectors],
             "available_providers": self.available_providers,
             "diagnostic": self.diagnostic,
@@ -182,10 +308,10 @@ def discover_connectors(
     *,
     runner: CommandRunner | None = None,
 ) -> DiscoveryResult:
-    """Inspect Sprites connector buckets via `sprite-env connectors list --json`."""
+    """Inspect Sprites connector buckets via `sprite-env connectors list`."""
     exec_fn = runner or _default_command_runner
     try:
-        exit_code, stdout, _stderr = exec_fn(list(DISCOVERY_ARGV), DISCOVERY_TIMEOUT_SEC)
+        raw_result = exec_fn(list(DISCOVERY_ARGV), DISCOVERY_TIMEOUT_SEC)
     except FileNotFoundError:
         return DiscoveryResult(
             discovery_available=False,
@@ -193,6 +319,7 @@ def discover_connectors(
             connectors=[],
             available_providers=[],
             diagnostic="sprite-env CLI is not available in this environment.",
+            reason_code="cli_unavailable",
         )
     except subprocess.TimeoutExpired:
         return DiscoveryResult(
@@ -201,6 +328,7 @@ def discover_connectors(
             connectors=[],
             available_providers=[],
             diagnostic="Connector discovery timed out.",
+            reason_code="timeout",
         )
     except OSError:
         return DiscoveryResult(
@@ -209,26 +337,102 @@ def discover_connectors(
             connectors=[],
             available_providers=[],
             diagnostic="Unable to execute sprite-env connector discovery.",
+            reason_code="os_error",
         )
 
-    if exit_code != 0 or not stdout.strip():
+    if len(raw_result) == 4:
+        exit_code, stdout, _stderr, runner_truncated = raw_result
+    elif len(raw_result) == 3:
+        exit_code, stdout, _stderr = raw_result
+        runner_truncated = False
+    else:
         return DiscoveryResult(
             discovery_available=False,
             github_configured=False,
             connectors=[],
             available_providers=[],
-            diagnostic="Connector discovery command returned no valid data.",
+            diagnostic="Connector discovery runner returned an invalid result.",
+            reason_code="invalid_runner_result",
+        )
+
+    if not isinstance(stdout, str):
+        return DiscoveryResult(
+            discovery_available=False,
+            github_configured=False,
+            connectors=[],
+            available_providers=[],
+            diagnostic="Connector discovery command returned non-text output.",
+            reason_code="malformed_output",
+        )
+
+    if runner_truncated or len(stdout.encode("utf-8", errors="replace")) > MAX_DISCOVERY_BYTES:
+        return DiscoveryResult(
+            discovery_available=False,
+            github_configured=False,
+            connectors=[],
+            available_providers=[],
+            diagnostic=(
+                f"Connector discovery output exceeded {MAX_DISCOVERY_BYTES} bytes "
+                "and was truncated; partial catalog was not parsed."
+            ),
+            partial_discovery=True,
+            truncated=True,
+            reason_code="output_truncated",
+        )
+
+    if exit_code != 0:
+        return DiscoveryResult(
+            discovery_available=False,
+            github_configured=False,
+            connectors=[],
+            available_providers=[],
+            diagnostic="Connector discovery command exited with an error.",
+            reason_code="command_failed",
+        )
+
+    if not stdout.strip():
+        return DiscoveryResult(
+            discovery_available=False,
+            github_configured=False,
+            connectors=[],
+            available_providers=[],
+            diagnostic="Connector discovery command returned no data.",
+            reason_code="empty_output",
         )
 
     try:
         payload = json.loads(stdout)
-    except (json.JSONDecodeError, ValueError):
+    except json.JSONDecodeError as exc:
+        if _is_truncated_json_error(stdout, exc):
+            return DiscoveryResult(
+                discovery_available=False,
+                github_configured=False,
+                connectors=[],
+                available_providers=[],
+                diagnostic=(
+                    "Connector discovery output was truncated before valid JSON "
+                    "completed; partial catalog was not parsed."
+                ),
+                partial_discovery=True,
+                truncated=True,
+                reason_code="truncated_json",
+            )
         return DiscoveryResult(
             discovery_available=False,
             github_configured=False,
             connectors=[],
             available_providers=[],
             diagnostic="Connector discovery output was malformed JSON.",
+            reason_code="malformed_json",
+        )
+    except ValueError:
+        return DiscoveryResult(
+            discovery_available=False,
+            github_configured=False,
+            connectors=[],
+            available_providers=[],
+            diagnostic="Connector discovery output was malformed JSON.",
+            reason_code="malformed_json",
         )
 
     if not isinstance(payload, dict):
@@ -238,15 +442,27 @@ def discover_connectors(
             connectors=[],
             available_providers=[],
             diagnostic="Connector discovery output was not a JSON object.",
+            reason_code="invalid_root",
         )
 
     connectors: list[PublicConnectorInfo] = []
     github_handle: InternalConnectorHandle | None = None
     saw_invalid_github_gw = False
+    partial_discovery = False
+    truncated = False
+    partial_notes: list[str] = []
+    reason_code: str | None = None
 
     raw_connections = payload.get("connections")
     if isinstance(raw_connections, list):
-        for entry in raw_connections[:50]:
+        if len(raw_connections) > MAX_CONNECTIONS_SCAN:
+            partial_discovery = True
+            truncated = True
+            reason_code = reason_code or "catalog_limit_reached"
+            partial_notes.append(
+                f"Configured connections list exceeded scan limit ({MAX_CONNECTIONS_SCAN})."
+            )
+        for entry in raw_connections[:MAX_CONNECTIONS_SCAN]:
             if not isinstance(entry, dict):
                 continue
             provider = str(entry.get("provider") or "").strip().lower()
@@ -292,10 +508,21 @@ def discover_connectors(
                         reason_code=None if gw else "invalid_gateway_metadata",
                     )
                 )
+    elif raw_connections is not None:
+        partial_discovery = True
+        reason_code = reason_code or "invalid_connections_field"
+        partial_notes.append("Discovery 'connections' field was not a list.")
 
     raw_restricted = payload.get("restricted")
     if isinstance(raw_restricted, list):
-        for entry in raw_restricted[:50]:
+        if len(raw_restricted) > MAX_RESTRICTED_SCAN:
+            partial_discovery = True
+            truncated = True
+            reason_code = reason_code or "catalog_limit_reached"
+            partial_notes.append(
+                f"Restricted connections list exceeded scan limit ({MAX_RESTRICTED_SCAN})."
+            )
+        for entry in raw_restricted[:MAX_RESTRICTED_SCAN]:
             if not isinstance(entry, dict):
                 continue
             provider = str(entry.get("provider") or "").strip().lower()
@@ -312,27 +539,54 @@ def discover_connectors(
                     reason_code="access_policy_denied",
                 )
             )
+    elif raw_restricted is not None:
+        partial_discovery = True
+        reason_code = reason_code or "invalid_restricted_field"
+        partial_notes.append("Discovery 'restricted' field was not a list.")
 
     available_providers: list[str] = []
     raw_available = payload.get("available")
     if isinstance(raw_available, list):
-        for entry in raw_available[:50]:
-            if isinstance(entry, dict) and isinstance(entry.get("provider"), str):
-                prov = entry["provider"].strip().lower()
-                if prov:
-                    available_providers.append(sanitize_untrusted_text(prov, 48))
-            elif isinstance(entry, str) and entry.strip():
-                available_providers.append(sanitize_untrusted_text(entry.strip().lower(), 48))
+        if len(raw_available) > MAX_AVAILABLE_SCAN:
+            partial_discovery = True
+            truncated = True
+            reason_code = reason_code or "catalog_limit_reached"
+            partial_notes.append(
+                f"Available providers catalog exceeded scan limit ({MAX_AVAILABLE_SCAN})."
+            )
+        for entry in raw_available[:MAX_AVAILABLE_SCAN]:
+            candidate: str | None = None
+            if isinstance(entry, dict):
+                candidate = _normalize_available_provider(entry.get("provider"))
+            elif isinstance(entry, str):
+                candidate = _normalize_available_provider(entry)
+            if candidate is not None:
+                available_providers.append(candidate)
+    elif raw_available is not None:
+        partial_discovery = True
+        reason_code = reason_code or "invalid_available_field"
+        partial_notes.append("Discovery 'available' field was not a list.")
     available_providers = sorted(set(available_providers))
 
-    diagnostic: str | None = None
+    diagnostic_parts: list[str] = list(partial_notes)
     if github_handle is None:
         if saw_invalid_github_gw:
-            diagnostic = "GitHub connector metadata did not provide a valid gateway URL."
+            reason_code = reason_code or "invalid_gateway_metadata"
+            diagnostic_parts.append(
+                "GitHub connector metadata did not provide a valid gateway URL."
+            )
         elif any(c.provider == "github" and c.status == "restricted" for c in connectors):
-            diagnostic = "GitHub connector exists but is restricted by access policy for this Sprite."
+            reason_code = reason_code or "github_restricted"
+            diagnostic_parts.append(
+                "GitHub connector exists but is restricted by access policy for this Sprite."
+            )
         else:
-            diagnostic = "No authorized GitHub connector was discovered for this Sprite."
+            reason_code = reason_code or "no_github_connection"
+            diagnostic_parts.append(
+                "No authorized GitHub connector was discovered for this Sprite."
+            )
+
+    diagnostic = " ".join(diagnostic_parts) if diagnostic_parts else None
 
     return DiscoveryResult(
         discovery_available=True,
@@ -340,5 +594,8 @@ def discover_connectors(
         connectors=connectors,
         available_providers=available_providers,
         diagnostic=diagnostic,
+        partial_discovery=partial_discovery,
+        truncated=truncated,
+        reason_code=reason_code,
         github_handle=github_handle,
     )
