@@ -346,6 +346,141 @@ class SpritesClient:
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise SpritesInvalidResponseError(known_secrets=(known_token,)) from exc
 
+    def create_sprite(
+        self,
+        name: str | None = None,
+        *,
+        start: bool = False,
+    ) -> dict[str, Any]:
+        """Create a Sprite via `POST /v1/sprites` (default `start=False`)."""
+        cfg, base_url = self._require_config(require_sprite_name=False)
+        target_name = name if name is not None else cfg.sprite_name
+        if not target_name:
+            raise SpritesUnavailableError(
+                "SPRITES_NAME is not configured on the backend.",
+                code="sprites_name_missing",
+            )
+        # Validate identifier safely (never pass traversal/special chars)
+        _validate_segment(target_name, "sprite_name")
+        clean_name = target_name.strip()
+        url = f"{base_url}/v1/sprites"
+        body = json.dumps({"name": clean_name, "start": bool(start)}).encode("utf-8")
+        _, raw = self._request("POST", url, cfg=cfg, body=body)
+        parsed = self._parse_json(raw, known_token=cfg._token or "")
+        if not isinstance(parsed, dict):
+            raise SpritesInvalidResponseError(known_secrets=(cfg._token or "",))
+        return _sanitize_connector_dict(parsed)
+
+    def list_sprites(self) -> list[dict[str, Any]]:
+        """List Sprites in the token's org via `GET /v1/sprites` (sanitized)."""
+        cfg, base_url = self._require_config(require_sprite_name=False)
+        url = f"{base_url}/v1/sprites"
+        _, raw = self._request("GET", url, cfg=cfg)
+        parsed = self._parse_json(raw, known_token=cfg._token or "")
+        if isinstance(parsed, list):
+            items = parsed
+        elif isinstance(parsed, dict) and isinstance(parsed.get("sprites"), list):
+            items = parsed["sprites"]
+        elif isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
+            items = parsed["data"]
+        else:
+            raise SpritesInvalidResponseError(known_secrets=(cfg._token or "",))
+        return [
+            _sanitize_connector_dict(item)
+            for item in items
+            if isinstance(item, dict)
+        ]
+
+    def get_sprite(self, name: str | None = None) -> dict[str, Any]:
+        """Inspect one Sprite via `GET /v1/sprites/{name}` (sanitized)."""
+        cfg, base_url = self._require_config(require_sprite_name=False)
+        target_name = name if name is not None else cfg.sprite_name
+        if not target_name:
+            raise SpritesUnavailableError(
+                "SPRITES_NAME is not configured on the backend.",
+                code="sprites_name_missing",
+            )
+        sprite_seg = _validate_segment(target_name, "sprite_name")
+        url = f"{base_url}/v1/sprites/{sprite_seg}"
+        _, raw = self._request("GET", url, cfg=cfg)
+        parsed = self._parse_json(raw, known_token=cfg._token or "")
+        if not isinstance(parsed, dict):
+            raise SpritesInvalidResponseError(known_secrets=(cfg._token or "",))
+        return _sanitize_connector_dict(parsed)
+
+    def _parse_lifecycle_response(
+        self,
+        raw: bytes,
+        *,
+        known_token: str,
+    ) -> dict[str, Any]:
+        """Parse empty, JSON-object, or NDJSON lifecycle responses safely."""
+        if not raw or not raw.strip():
+            return {}
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SpritesInvalidResponseError(known_secrets=(known_token,)) from exc
+
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            lines = [line for line in text.splitlines() if line.strip()]
+            if len(lines) <= 1:
+                raise SpritesInvalidResponseError(known_secrets=(known_token,))
+            events: list[dict[str, Any]] = []
+            for line in lines:
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise SpritesInvalidResponseError(known_secrets=(known_token,)) from exc
+                if not isinstance(item, dict):
+                    raise SpritesInvalidResponseError(known_secrets=(known_token,))
+                events.append(_sanitize_connector_dict(item))
+            return {"events": events}
+
+        if not isinstance(parsed, dict):
+            raise SpritesInvalidResponseError(known_secrets=(known_token,))
+        return _sanitize_connector_dict(parsed)
+
+    def start_sprite(self, name: str | None = None) -> dict[str, Any]:
+        """Start a Sprite via `POST /v1/sprites/{name}/start` (sanitized)."""
+        cfg, base_url = self._require_config(require_sprite_name=False)
+        target_name = name if name is not None else cfg.sprite_name
+        if not target_name:
+            raise SpritesUnavailableError(
+                "SPRITES_NAME is not configured on the backend.",
+                code="sprites_name_missing",
+            )
+        sprite_seg = _validate_segment(target_name, "sprite_name")
+        url = f"{base_url}/v1/sprites/{sprite_seg}/start"
+        _, raw = self._request(
+            "POST",
+            url,
+            cfg=cfg,
+            accept="application/x-ndjson, application/json",
+        )
+        return self._parse_lifecycle_response(raw, known_token=cfg._token or "")
+
+    def stop_sprite(self, name: str | None = None) -> dict[str, Any]:
+        """Stop a Sprite via `POST /v1/sprites/{name}/stop` (sanitized)."""
+        cfg, base_url = self._require_config(require_sprite_name=False)
+        target_name = name if name is not None else cfg.sprite_name
+        if not target_name:
+            raise SpritesUnavailableError(
+                "SPRITES_NAME is not configured on the backend.",
+                code="sprites_name_missing",
+            )
+        sprite_seg = _validate_segment(target_name, "sprite_name")
+        url = f"{base_url}/v1/sprites/{sprite_seg}/stop"
+        _, raw = self._request(
+            "POST",
+            url,
+            cfg=cfg,
+            accept="application/x-ndjson, application/json",
+        )
+        return self._parse_lifecycle_response(raw, known_token=cfg._token or "")
+
     def get_active_session_id(self, job_id: str) -> str | None:
         with self._sessions_lock:
             return self._active_sessions.get(job_id)
@@ -559,18 +694,14 @@ class SpritesClient:
                     ev.get("exit_status"), bool
                 ):
                     exit_status = ev["exit_status"]
-                err_code = ev.get("error")
-                if isinstance(err_code, dict):
-                    err_code = err_code.get("code")
-                elif not isinstance(err_code, str):
-                    err_code = ev.get("code") if isinstance(ev.get("code"), str) else None
+                err_code = _extract_exec_event_error_code(ev)
                 if err_code:
                     exc = map_sprites_exec_error(err_code, known_secrets=(known_token,))
                     if session_id is not None:
                         exc.session_id = session_id  # type: ignore[attr-defined]
                     raise exc
             elif ev_type == "error":
-                err_code = ev.get("code") if isinstance(ev.get("code"), str) else None
+                err_code = _extract_exec_event_error_code(ev)
                 exc = map_sprites_exec_error(err_code, known_secrets=(known_token,))
                 if session_id is not None:
                     exc.session_id = session_id  # type: ignore[attr-defined]
@@ -713,6 +844,21 @@ class SpritesClient:
         if not isinstance(parsed, dict):
             raise SpritesInvalidResponseError(known_secrets=(cfg._token or "",))
         return _sanitize_connector_dict(parsed)
+
+
+def _extract_exec_event_error_code(event: Mapping[str, Any]) -> str | None:
+    """Read error code from nested `error.code`, string `error`, or top-level `code`."""
+    err_val = event.get("error")
+    if isinstance(err_val, dict):
+        nested = err_val.get("code")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    elif isinstance(err_val, str) and err_val.strip():
+        return err_val.strip()
+    top_code = event.get("code")
+    if isinstance(top_code, str) and top_code.strip():
+        return top_code.strip()
+    return None
 
 
 def _merge_terminal_output(

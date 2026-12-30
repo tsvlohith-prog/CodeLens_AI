@@ -536,6 +536,209 @@ class SpritesClientTests(unittest.TestCase):
             ("first\nsecond\n", ""),
         )
 
+    def test_sprite_create_list_get_and_nested_ndjson_errors(self) -> None:
+        tok = "fm2_fake_sprite_token_abcdef"
+        seen: list[tuple[str, str, dict[str, str], dict | None]] = []
+
+        def fake_transport(method, url, headers, body, timeout_sec, max_bytes):
+            parsed_body = json.loads(body.decode("utf-8")) if body else None
+            seen.append((method, url, dict(headers), parsed_body))
+            if method == "POST" and url.endswith("/v1/sprites"):
+                return 201, {}, json.dumps({
+                    "id": "sprite-1",
+                    "name": "codelens-agent",
+                    "status": "cold",
+                    "token": tok,
+                }).encode("utf-8")
+            if method == "GET" and url.endswith("/v1/sprites"):
+                return 200, {}, json.dumps({
+                    "sprites": [
+                        {"id": "sprite-1", "name": "codelens-agent", "status": "cold"}
+                    ]
+                }).encode("utf-8")
+            if method == "GET" and url.endswith("/v1/sprites/codelens-agent"):
+                return 200, {}, json.dumps({
+                    "id": "sprite-1",
+                    "name": "codelens-agent",
+                    "status": "warm",
+                    "api_key": tok,
+                }).encode("utf-8")
+            raise AssertionError(f"Unexpected call: {method} {url}")
+
+        client = SpritesClient(
+            config_provider=lambda: _enabled_cfg(token=tok),
+            transport=fake_transport,
+        )
+        created = client.create_sprite()
+        self.assertEqual(created["name"], "codelens-agent")
+        self.assertNotIn("token", created)
+        self.assertNotIn(tok, json.dumps(created))
+
+        sprites = client.list_sprites()
+        self.assertEqual(len(sprites), 1)
+        self.assertEqual(sprites[0]["name"], "codelens-agent")
+
+        info = client.get_sprite("codelens-agent")
+        self.assertEqual(info["status"], "warm")
+        self.assertNotIn("api_key", info)
+        self.assertNotIn(tok, json.dumps(info))
+
+        # Exact HTTP methods, paths, body, auth & version headers
+        self.assertEqual(seen[0][0], "POST")
+        self.assertEqual(seen[0][1], "https://api.sprites.dev/v1/sprites")
+        self.assertEqual(seen[0][3], {"name": "codelens-agent", "start": False})
+        self.assertEqual(seen[1][0], "GET")
+        self.assertEqual(seen[1][1], "https://api.sprites.dev/v1/sprites")
+        self.assertEqual(seen[2][0], "GET")
+        self.assertEqual(seen[2][1], "https://api.sprites.dev/v1/sprites/codelens-agent")
+        for _, _, headers, _ in seen:
+            self.assertEqual(headers["Authorization"], f"Bearer {tok}")
+            self.assertEqual(headers["Sprites-Api-Version"], "2026-12-01")
+
+        # Redirect rejection on create_sprite
+        redir_client = SpritesClient(
+            config_provider=lambda: _enabled_cfg(token=tok),
+            transport=lambda *args: (307, {"location": "https://evil.example/"}, b""),
+        )
+        with self.assertRaises(SpritesRedirectBlockedError) as r_ctx:
+            redir_client.create_sprite("codelens-agent")
+        self.assertNotIn(tok, r_ctx.exception.message)
+
+        # Nested `error.code` AND top-level `code` in NDJSON `type == "error"`
+        nested_err_client = SpritesClient(
+            config_provider=lambda: _enabled_cfg(token=tok),
+            transport=lambda *args: (
+                200,
+                {},
+                b'{"type":"exec_status","session_id":"sess-err-1"}\n'
+                b'{"type":"error","error":{"code":"exec_timeout","message":"secret '
+                + tok.encode("utf-8")
+                + b'"}}',
+            ),
+        )
+        with self.assertRaises(SpritesExecTimeoutError) as ne_ctx:
+            nested_err_client.exec_command(["python3", "-I", "-B", "/home/sprite/codelens_agent/agent.py"])
+        self.assertEqual(getattr(ne_ctx.exception, "session_id", None), "sess-err-1")
+        self.assertNotIn(tok, ne_ctx.exception.message)
+
+        top_err_client = SpritesClient(
+            config_provider=lambda: _enabled_cfg(token=tok),
+            transport=lambda *args: (
+                200,
+                {},
+                b'{"type":"error","code":"exec_timeout"}',
+            ),
+        )
+        with self.assertRaises(SpritesExecTimeoutError):
+            top_err_client.exec_command(["python3", "-I", "-B", "/home/sprite/codelens_agent/agent.py"])
+
+    def test_sprite_start_and_stop_lifecycle_helpers(self) -> None:
+        tok = "fm2_lifecycle_secret_123456"
+        seen: list[tuple[str, str, dict[str, str], bytes | None]] = []
+
+        def fake_transport(method, url, headers, body, timeout_sec, max_bytes):
+            seen.append((method, url, dict(headers), body))
+            if url.endswith("/v1/sprites/codelens-agent/start"):
+                ndjson = "\n".join(
+                    [
+                        json.dumps({"status": "booting"}),
+                        json.dumps({"status": "running", "token": tok}),
+                    ]
+                ).encode("utf-8")
+                return 200, {}, ndjson
+            if url.endswith("/v1/sprites/codelens-agent/stop"):
+                return 200, {}, json.dumps({"status": "warm_stopped", "api_key": tok}).encode("utf-8")
+            if url.endswith("/v1/sprites/other-sprite/start"):
+                return 200, {}, b""
+            if url.endswith("/v1/sprites/other-sprite/stop"):
+                return 200, {}, b""
+            raise AssertionError(f"Unexpected call: {method} {url}")
+
+        client = SpritesClient(
+            config_provider=lambda: _enabled_cfg(token=tok),
+            transport=fake_transport,
+        )
+
+        # Default configured Sprite name (NDJSON start + JSON stop)
+        started = client.start_sprite()
+        self.assertEqual(started["events"][-1]["status"], "running")
+        self.assertNotIn(tok, json.dumps(started))
+
+        stopped = client.stop_sprite()
+        self.assertEqual(stopped["status"], "warm_stopped")
+        self.assertNotIn("api_key", stopped)
+        self.assertNotIn(tok, json.dumps(stopped))
+
+        # Explicit Sprite name with empty response bodies
+        self.assertEqual(client.start_sprite("other-sprite"), {})
+        self.assertEqual(client.stop_sprite("other-sprite"), {})
+
+        # Verify exact HTTP methods, paths, empty bodies, auth & API version headers
+        expected = [
+            ("POST", "https://api.sprites.dev/v1/sprites/codelens-agent/start"),
+            ("POST", "https://api.sprites.dev/v1/sprites/codelens-agent/stop"),
+            ("POST", "https://api.sprites.dev/v1/sprites/other-sprite/start"),
+            ("POST", "https://api.sprites.dev/v1/sprites/other-sprite/stop"),
+        ]
+        self.assertEqual([(m, u) for m, u, _, _ in seen], expected)
+        for _, _, headers, body in seen:
+            self.assertIsNone(body)
+            self.assertEqual(headers["Authorization"], f"Bearer {tok}")
+            self.assertEqual(headers["Sprites-Api-Version"], "2026-12-01")
+
+        # Invalid Sprite name & missing configured name rejected before HTTP call
+        with self.assertRaises(SpritesError) as bad_ctx:
+            client.start_sprite("../evil")
+        self.assertEqual(bad_ctx.exception.code, "invalid_identifier")
+        with self.assertRaises(SpritesError) as bad_stop:
+            client.stop_sprite("../evil")
+        self.assertEqual(bad_stop.exception.code, "invalid_identifier")
+
+        no_name_client = SpritesClient(
+            config_provider=lambda: _enabled_cfg(token=tok, sprite_name=None),
+            transport=fake_transport,
+        )
+        with self.assertRaises(SpritesUnavailableError) as nn_start:
+            no_name_client.start_sprite()
+        self.assertEqual(nn_start.exception.code, "sprites_name_missing")
+        with self.assertRaises(SpritesUnavailableError) as nn_stop:
+            no_name_client.stop_sprite()
+        self.assertEqual(nn_stop.exception.code, "sprites_name_missing")
+
+        # HTTP error mapping & secret redaction
+        err_client = SpritesClient(
+            config_provider=lambda: _enabled_cfg(token=tok),
+            transport=lambda *args: (502, {}, f"upstream failed {tok}".encode("utf-8")),
+        )
+        with self.assertRaises(SpritesUpstreamError) as e_start:
+            err_client.start_sprite()
+        self.assertNotIn(tok, e_start.exception.message)
+        with self.assertRaises(SpritesUpstreamError) as e_stop:
+            err_client.stop_sprite()
+        self.assertNotIn(tok, e_stop.exception.message)
+
+        # Redirect rejection & secret redaction
+        redir_client = SpritesClient(
+            config_provider=lambda: _enabled_cfg(token=tok),
+            transport=lambda *args: (302, {"location": "https://evil.example/"}, f"{tok}".encode("utf-8")),
+        )
+        with self.assertRaises(SpritesRedirectBlockedError) as r_start:
+            redir_client.start_sprite()
+        self.assertNotIn(tok, r_start.exception.message)
+        with self.assertRaises(SpritesRedirectBlockedError) as r_stop:
+            redir_client.stop_sprite()
+        self.assertNotIn(tok, r_stop.exception.message)
+
+        # Malformed response rejected safely without leaking token
+        bad_client = SpritesClient(
+            config_provider=lambda: _enabled_cfg(token=tok),
+            transport=lambda *args: (200, {}, b"{bad-json"),
+        )
+        with self.assertRaises(SpritesInvalidResponseError):
+            bad_client.start_sprite()
+        with self.assertRaises(SpritesInvalidResponseError):
+            bad_client.stop_sprite()
+
 
 if __name__ == "__main__":
     unittest.main()
