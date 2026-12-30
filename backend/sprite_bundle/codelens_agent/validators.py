@@ -21,7 +21,8 @@ _REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-/]{0,127}$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _GATEWAY_URL_RE = re.compile(r"(?i)https?://[^\s\"']*/v1/gateway/[^\s\"']*")
 _TOKEN_LEAK_RE = re.compile(
-    r"(?:gh[opusr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|"
+    r"(?:(?<![A-Za-z0-9_])fm2_[A-Za-z0-9_\-]{12,}|"
+    r"gh[opusr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|"
     r"AIza[0-9A-Za-z_\-]{12,}|gsk_[0-9A-Za-z_\-]{12,}|"
     r"sk-or-v1-[0-9A-Za-z_\-]{12,}|Bearer\s+\S+)"
 )

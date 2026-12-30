@@ -246,7 +246,7 @@ def run_task_dict(
             out["warnings"].append(discovery.diagnostic)
             if not discovery.discovery_available:
                 out["error"] = discovery.diagnostic
-        return _enforce_output_budget(out)
+        return _enforce_output_budget(_scrub_output_strings(out))
 
     out = _base_response(task, ok=False, discovery=discovery)
     out["owner"] = task_cfg["owner"]

@@ -30,9 +30,13 @@ from codelens_agent.agent import (  # noqa: E402
 )
 from codelens_agent.connector_discovery import (  # noqa: E402
     DISCOVERY_ARGV,
+    FALLBACK_SPRITE_ENV_PATH,
     MAX_AVAILABLE_SCAN,
     MAX_DISCOVERY_BYTES,
+    DiscoveryResult,
+    PublicConnectorInfo,
     _default_command_runner,
+    _resolve_sprite_env_executable,
     discover_connectors,
     validate_discovered_gateway_url,
 )
@@ -41,6 +45,7 @@ from codelens_agent.validators import (  # noqa: E402
     MAX_FILE_BYTES,
     MAX_OUTPUT_BYTES,
     ValidationError,
+    sanitize_untrusted_text,
     validate_repo_path,
     validate_task_envelope,
 )
@@ -654,6 +659,139 @@ class SpriteAgentBundleTests(unittest.TestCase):
                 _safe_cleanup_task_file(task_b)
                 self.assertFalse(task_b.exists())
                 self.assertFalse(job_b.exists())
+
+    def test_phase_7_7_hardening_fixes(self) -> None:
+        # 1. sprite-env resolution: shutil.which -> /.sprite/bin/sprite-env -> cli_unavailable
+        import io
+
+        class _FakeProc:
+            def __init__(self, argv, **kwargs):
+                self.argv = argv
+                self.kwargs = kwargs
+                self.stdout = io.BytesIO(b'{"available": []}')
+                self.stderr = io.BytesIO(b"")
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                return None
+
+        # (a) PATH lookup succeeds via shutil.which
+        spawned_which: list[tuple[list[str], dict]] = []
+
+        def fake_popen_which(argv, **kwargs):
+            spawned_which.append((list(argv), kwargs))
+            return _FakeProc(argv, **kwargs)
+
+        with patch("codelens_agent.connector_discovery.shutil.which", return_value="/custom/bin/sprite-env"), patch(
+            "codelens_agent.connector_discovery.subprocess.Popen", side_effect=fake_popen_which
+        ):
+            self.assertEqual(_resolve_sprite_env_executable(), "/custom/bin/sprite-env")
+            rc, out_txt, _err, trunc = _default_command_runner(list(DISCOVERY_ARGV), 5.0)
+            self.assertEqual(rc, 0)
+            self.assertFalse(trunc)
+            self.assertEqual(out_txt, '{"available": []}')
+            self.assertEqual(spawned_which[0][0], ["/custom/bin/sprite-env", "connectors", "list"])
+            self.assertFalse(spawned_which[0][1]["shell"])
+
+        # (b) PATH lookup misses -> falls back to verified /.sprite/bin/sprite-env when executable
+        spawned_fb: list[tuple[list[str], dict]] = []
+
+        def fake_popen_fb(argv, **kwargs):
+            spawned_fb.append((list(argv), kwargs))
+            return _FakeProc(argv, **kwargs)
+
+        with patch("codelens_agent.connector_discovery.shutil.which", return_value=None), patch(
+            "codelens_agent.connector_discovery.os.path.isfile", return_value=True
+        ) as mock_isfile, patch(
+            "codelens_agent.connector_discovery.os.access", return_value=True
+        ) as mock_access, patch(
+            "codelens_agent.connector_discovery.subprocess.Popen", side_effect=fake_popen_fb
+        ):
+            self.assertEqual(_resolve_sprite_env_executable(), FALLBACK_SPRITE_ENV_PATH)
+            mock_isfile.assert_called_with(FALLBACK_SPRITE_ENV_PATH)
+            mock_access.assert_called_with(FALLBACK_SPRITE_ENV_PATH, os.X_OK)
+            _default_command_runner(list(DISCOVERY_ARGV), 5.0)
+            self.assertEqual(spawned_fb[0][0], [FALLBACK_SPRITE_ENV_PATH, "connectors", "list"])
+            self.assertFalse(spawned_fb[0][1]["shell"])
+
+        # (c) Neither available (or fallback not executable) -> structured cli_unavailable
+        with patch("codelens_agent.connector_discovery.shutil.which", return_value=None), patch(
+            "codelens_agent.connector_discovery.os.path.isfile", return_value=True
+        ), patch("codelens_agent.connector_discovery.os.access", return_value=False):
+            self.assertIsNone(_resolve_sprite_env_executable())
+            res_missing = discover_connectors()
+            self.assertFalse(res_missing.discovery_available)
+            self.assertFalse(res_missing.github_configured)
+            self.assertEqual(res_missing.reason_code, "cli_unavailable")
+
+        # 2. discover_connectors output passes through _scrub_output_strings()
+        leaky_discovery = DiscoveryResult(
+            discovery_available=True,
+            github_configured=False,
+            connectors=[
+                PublicConnectorInfo(
+                    provider="github",
+                    connection_id_hint="****1234",
+                    status="invalid_metadata",
+                    allowed_for_sprite=False,
+                    reason_code="bad gw.internal/v1/gateway/github/conn-9 fm2_SecretToken123456",
+                )
+            ],
+            available_providers=["github"],
+            diagnostic=(
+                "Leak test fm2_DiagSecret_999999 and "
+                "gw.internal/v1/gateway/github/conn-1 and "
+                "ghp_ExampleLeak123456 and Bearer SuperSecretHdr"
+            ),
+            reason_code="invalid_gateway_metadata",
+        )
+        with patch.object(agent_mod, "discover_connectors", return_value=leaky_discovery):
+            disc_out = run_task_dict({"task": "discover_connectors"})
+        dumped_disc = json.dumps(disc_out)
+        for secret in (
+            "fm2_SecretToken123456",
+            "fm2_DiagSecret_999999",
+            "gw.internal/v1/gateway/",
+            "ghp_ExampleLeak123456",
+            "SuperSecretHdr",
+        ):
+            self.assertNotIn(secret, dumped_disc)
+        self.assertIn("[REDACTED]", dumped_disc)
+        self.assertIn("[REDACTED_GATEWAY]", dumped_disc)
+        self.assertTrue(disc_out["ok"])
+        self.assertTrue(disc_out["discovery_available"])
+        self.assertEqual(disc_out["available_providers"], ["github"])
+
+        # 3. fm2_ + existing token redaction and no false positives on ordinary identifiers
+        for raw_secret in (
+            "fm2_1234567890ab",
+            "fm2_AbCdEf_123456-xyz99",
+            "ghp_1234567890ab",
+            "github_pat_1234567890ab",
+            "AIzaSyFakeKey123456",
+            "gsk_FakeGroqKey12345",
+            "sk-or-v1-FakeOpenRouter12",
+            "Bearer MyTokenValue",
+        ):
+            self.assertEqual(sanitize_untrusted_text(raw_secret), "[REDACTED]", raw_secret)
+
+        self.assertEqual(
+            sanitize_untrusted_text("auth=fm2_Embedded_Token-0123 done"),
+            "auth=[REDACTED] done",
+        )
+        for safe_ident in (
+            "fm2_short",
+            "fm2_enabled",
+            "my_fm2_config_option",
+            "transform2_abcdefghijkl",
+            "normal_variable_name",
+        ):
+            self.assertEqual(sanitize_untrusted_text(safe_ident), safe_ident, safe_ident)
 
 
 class AgentApiAndServiceTests(unittest.TestCase):

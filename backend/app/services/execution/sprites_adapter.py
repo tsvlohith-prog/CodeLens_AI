@@ -191,7 +191,6 @@ class SpritesExecutionAdapter(ExecutionAdapter):
         client.write_file(task_path, task_payload_bytes)
         return client.exec_command(
             ["python3", "-I", "-B", agent_path, task_path],
-            env={"PYTHONDONTWRITEBYTECODE": "1"},
             timeout_ms=cfg.exec_timeout_ms,
             max_output_bytes=cfg.max_output_bytes,
             stream=True,

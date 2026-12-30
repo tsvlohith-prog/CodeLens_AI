@@ -18,7 +18,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import ipaddress
 import json
+import os
 import re
+import shutil
 import subprocess
 import threading
 from typing import Any
@@ -27,6 +29,7 @@ from urllib.parse import urlparse
 from codelens_agent.validators import sanitize_untrusted_text
 
 DISCOVERY_ARGV = ["sprite-env", "connectors", "list"]
+FALLBACK_SPRITE_ENV_PATH = "/.sprite/bin/sprite-env"
 DISCOVERY_TIMEOUT_SEC = 5.0
 MAX_DISCOVERY_BYTES = 524_288
 MAX_STDERR_BYTES = 2_048
@@ -78,13 +81,32 @@ def _read_bounded_stream(
             pass
 
 
+def _resolve_sprite_env_executable() -> str | None:
+    """Resolve `sprite-env` via PATH first, then the verified Sprite fallback."""
+    found = shutil.which("sprite-env")
+    if found:
+        return found
+    if os.path.isfile(FALLBACK_SPRITE_ENV_PATH) and os.access(
+        FALLBACK_SPRITE_ENV_PATH, os.X_OK
+    ):
+        return FALLBACK_SPRITE_ENV_PATH
+    return None
+
+
 def _default_command_runner(
     argv: list[str],
     timeout_sec: float,
 ) -> tuple[int, str, str, bool]:
     """Run discovery with bounded byte capture and explicit overflow detection."""
+    resolved_argv = list(argv)
+    if resolved_argv and resolved_argv[0] == "sprite-env":
+        exe = _resolve_sprite_env_executable()
+        if exe is None:
+            raise FileNotFoundError("sprite-env executable not found.")
+        resolved_argv[0] = exe
+
     proc = subprocess.Popen(
-        argv,
+        resolved_argv,
         shell=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

@@ -416,6 +416,9 @@ class SpritesClientTests(unittest.TestCase):
             ],
         )
         self.assertNotIn("command", seen_bodies[0])
+        self.assertNotIn("env", seen_bodies[0])
+        self.assertEqual(seen_bodies[0]["timeout_ms"], 10_000)
+        self.assertEqual(seen_bodies[0]["max_output_bytes"], 32_768)
 
         kill_res = adapter.cancel_agent_session("sess-99")
         self.assertEqual(kill_res["signal"], "TERM")
