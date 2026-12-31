@@ -9,6 +9,9 @@ import re
 from app.services.ai.schemas import AIUsageStats, ProviderId
 
 _API_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?<![A-Za-z0-9_])fm2_[A-Za-z0-9_\-]{12,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{12,}"),
+    re.compile(r"gh[opusr]_[A-Za-z0-9]{12,}"),
     re.compile(r"AIza[0-9A-Za-z_\-]{12,}"),
     re.compile(r"gsk_[0-9A-Za-z_\-]{12,}"),
     re.compile(r"sk-or-v1-[0-9A-Za-z_\-]{12,}"),

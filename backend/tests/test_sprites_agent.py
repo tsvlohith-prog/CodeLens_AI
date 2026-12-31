@@ -1704,6 +1704,159 @@ class AgentApiAndServiceTests(unittest.TestCase):
             self.assertEqual(exec_ctx.exception.code, "repository_allowlist_not_configured")
             self.assertEqual(adapter_miss.calls, [])
 
+    def test_phase_9_status_allowlist_partial_timeouts_and_redaction(self) -> None:
+        from app.services.ai.base import redact_secrets
+
+        # 1. redact_secrets scrubs Sprites fm2_ tokens and GitHub PAT formats
+        for fake_tok in (
+            "fm2_Phase9FakeToken_123456",
+            "ghp_Phase9FakePat123456",
+            "github_pat_Phase9FakeFine123456",
+        ):
+            self.assertEqual(redact_secrets(fake_tok), "[REDACTED]")
+
+        # 2. GET /api/agent/status exposes non-secret allowlist state safely
+        with patch.dict(
+            os.environ,
+            {
+                "SPRITES_ENABLED": "false",
+                "SPRITES_TOKEN": "",
+                "SPRITES_ALLOWED_REPOS": "acme/demo",
+            },
+            clear=False,
+        ):
+            st, hdrs, data = call_api("GET", "/api/agent/status")
+            self.assertEqual(st, 200)
+            self.assertEqual(hdrs.get("cache-control"), "no-store")
+            self.assertFalse(data["sprites_enabled"])
+            self.assertTrue(data["allowlist_configured"])
+            self.assertEqual(data["allowed_repos"], ["acme/demo"])
+            self.assertFalse(data["arbitrary_remote_exec_enabled"])
+            self.assertTrue(data["static_analysis_only"])
+
+        # Malformed SPRITES_ALLOWED_REPOS never crashes /api/agent/status with 500
+        with patch.dict(
+            os.environ,
+            {"SPRITES_ENABLED": "false", "SPRITES_ALLOWED_REPOS": "*/*"},
+            clear=False,
+        ):
+            st_bad, _, data_bad = call_api("GET", "/api/agent/status")
+            self.assertEqual(st_bad, 200)
+            self.assertFalse(data_bad["sprites_enabled"])
+            self.assertFalse(data_bad["allowlist_configured"])
+            self.assertEqual(data_bad["allowed_repos"], [])
+            self.assertIn("invalid", data_bad["message"].lower())
+
+        # 3. Partial analysis response returns HTTP 200 with truncation flags preserved
+        partial_out = {
+            "ok": True,
+            "task": "investigate_repo",
+            "static_analysis_only": True,
+            "executed_repo_code": False,
+            "connector_configured": True,
+            "discovery_available": True,
+            "partial_discovery": False,
+            "discovery_truncated": False,
+            "discovery_reason_code": None,
+            "connectors": [
+                {
+                    "provider": "custom_api",
+                    "connection_id_hint": "****0000",
+                    "status": "connected",
+                    "allowed_for_sprite": True,
+                }
+            ],
+            "available_providers": ["github"],
+            "owner": "acme",
+            "repo": "demo",
+            "ref": "main",
+            "default_branch": "main",
+            "description": "Synthetic repo github_pat_Phase9Leak123456",
+            "tree_preview": ["README.md", "main.py"],
+            "tree_truncated": True,
+            "files_analyzed": [
+                {
+                    "path": "main.py",
+                    "language": "python",
+                    "size_bytes": 120,
+                    "line_count": 8,
+                    "parsed_ok": True,
+                    "imports": [],
+                    "functions": [
+                        {
+                            "name": "hello",
+                            "lineno": 1,
+                            "end_lineno": 2,
+                            "args": ["name"],
+                            "decorators": [],
+                            "is_async": False,
+                            "docstring": "Say hi.",
+                        }
+                    ],
+                    "classes": [],
+                    "entry_points": [5],
+                    "risky_patterns": [],
+                    "injection_flags": [],
+                    "analysis_truncated": False,
+                }
+            ],
+            "readme_injection_flags": [],
+            "truncated": True,
+            "warnings": ["Reached file limit."],
+            "error": None,
+        }
+        svc_partial = AgentService(adapter=_FakeAdapter(partial_out), ai_manager=AIProviderManager())
+        with self._env_enabled(), patch.object(agent_api, "get_agent_service", return_value=svc_partial):
+            p_st, _, p_data = call_api(
+                "POST",
+                "/api/agent/investigate",
+                {
+                    "task": "investigate_repo",
+                    "owner": "acme",
+                    "repo": "demo",
+                    "include_ai_explanation": True,
+                    "ai_mode_override": "deterministic",
+                },
+            )
+            self.assertEqual(p_st, 200)
+            self.assertTrue(p_data["result"]["truncated"])
+            self.assertTrue(p_data["result"]["tree_truncated"])
+            self.assertEqual(p_data["result"]["warnings"], ["Reached file limit."])
+            self.assertFalse(p_data["executed_repo_code"])
+            self.assertNotIn("github_pat_Phase9Leak123456", json.dumps(p_data))
+
+        # 4. Upstream request timeout -> HTTP 504; malformed stdout -> HTTP 502; connector missing -> HTTP 503
+        svc_timeout = AgentService(adapter=_FakeAdapter(error=SpritesRequestTimeoutError()))
+        with self._env_enabled(), patch.object(agent_api, "get_agent_service", return_value=svc_timeout):
+            t_st, _, t_data = call_api(
+                "POST",
+                "/api/agent/investigate",
+                {"task": "investigate_repo", "owner": "acme", "repo": "demo"},
+            )
+            self.assertEqual(t_st, 504)
+            self.assertEqual(t_data["detail"]["code"], "sprites_request_timeout")
+
+        svc_bad_json = AgentService(adapter=_FakeAdapter(stdout_json="{not-json"))
+        with self._env_enabled(), patch.object(agent_api, "get_agent_service", return_value=svc_bad_json):
+            m_st, _, m_data = call_api(
+                "POST",
+                "/api/agent/investigate",
+                {"task": "investigate_repo", "owner": "acme", "repo": "demo"},
+            )
+            self.assertEqual(m_st, 502)
+            self.assertEqual(m_data["detail"]["code"], "sprites_invalid_response")
+
+        no_conn_out = {**partial_out, "ok": False, "connector_configured": False, "error": "No connector"}
+        svc_no_conn = AgentService(adapter=_FakeAdapter(no_conn_out))
+        with self._env_enabled(), patch.object(agent_api, "get_agent_service", return_value=svc_no_conn):
+            c_st, _, c_data = call_api(
+                "POST",
+                "/api/agent/investigate",
+                {"task": "investigate_repo", "owner": "acme", "repo": "demo"},
+            )
+            self.assertEqual(c_st, 503)
+            self.assertEqual(c_data["detail"]["code"], "connector_not_configured")
+
 
 if __name__ == "__main__":
     unittest.main()
