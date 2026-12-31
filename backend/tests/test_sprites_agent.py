@@ -36,8 +36,10 @@ from codelens_agent.connector_discovery import (  # noqa: E402
     MAX_DISCOVERY_BYTES,
     DiscoveryResult,
     PublicConnectorInfo,
+    TrustedConnectorPin,
     _default_command_runner,
     _resolve_sprite_env_executable,
+    build_trusted_connector_pin,
     discover_connectors,
     validate_discovered_gateway_url,
 )
@@ -854,10 +856,287 @@ class SpriteAgentBundleTests(unittest.TestCase):
                 )
         self.assertFalse(gw_called)
 
-        # 4. HTTPS validation remains strict (do NOT weaken sprite.internal yet)
-        self.assertIsNone(
-            validate_discovered_gateway_url("http://sprite.internal/v1/gateway/github/conn-1")
+        # 4. Phase 8.4 verified exact http://sprite.internal while HTTPS stays strict elsewhere
+        self.assertEqual(
+            validate_discovered_gateway_url("http://sprite.internal/v1/gateway/github/conn-1"),
+            "http://sprite.internal/v1/gateway/github/conn-1",
         )
+        self.assertEqual(
+            validate_discovered_gateway_url("http://sprite.internal/v1/gateway/custom_api/conn-1"),
+            "http://sprite.internal/v1/gateway/custom_api/conn-1",
+        )
+        for bad_http_gw in (
+            "http://sprite.internal:80/v1/gateway/custom_api/conn-1",
+            "http://sprite.internal:8080/v1/gateway/custom_api/conn-1",
+            "http://sprite.internal:/v1/gateway/custom_api/conn-1",
+            "http://sprite.internal./v1/gateway/custom_api/conn-1",
+            "http://sub.sprite.internal/v1/gateway/custom_api/conn-1",
+            "http://sprite.internal.evil.com/v1/gateway/custom_api/conn-1",
+            "http://user:pass@sprite.internal/v1/gateway/custom_api/conn-1",
+            "http://other-host/v1/gateway/custom_api/conn-1",
+            "http://127.0.0.1/v1/gateway/custom_api/conn-1",
+            "http://localhost/v1/gateway/custom_api/conn-1",
+            "http://sprite.internal/v1/gateway/",
+            "http://sprite.internal/v1/gateway/custom_api/conn-1?a=1",
+            "http://sprite.internal/v1/gateway/custom_api/conn-1#frag",
+            "http://sprite.internal/v1/gateway/custom_api/conn-1;p=1",
+            "http://sprite.internal/v1/gateway/../other",
+            "http://sprite.internal/v1/gateway/%2e%2e/other",
+            "http://sprite.internal/other/path",
+        ):
+            self.assertIsNone(validate_discovered_gateway_url(bad_http_gw), f"Should reject {bad_http_gw}")
+
+    def test_phase_8_4_pinned_custom_api_connector_and_config(self) -> None:
+        import io
+        import stat as _stat
+
+        pin = build_trusted_connector_pin(
+            {
+                "provider": "custom_api",
+                "connection_id": "fake-conn-id-Aoqg",
+                "provider_account_name": "codelens-github-ro",
+                "upstream_host": "api.github.com",
+            }
+        )
+        gw_url = "http://sprite.internal/v1/gateway/custom_api/fake-conn-id-Aoqg"
+        live_like_payload = json.dumps(
+            {
+                "connections": [
+                    {
+                        "id": "fake-conn-id-Aoqg",
+                        "provider": "custom_api",
+                        "name": None,
+                        "connection_type": "oauth",
+                        "provider_account_name": "codelens-github-ro",
+                        "upstream_host": "api.github.com",
+                        "gateway_base_url": gw_url,
+                        "manage_url": "https://fly.io/dashboard/private-manage",
+                    }
+                ],
+                "restricted": [],
+                "available": [{"provider": "github"}],
+            }
+        )
+
+        # 1. Without a trusted pin, custom_api is never selected as the GitHub connector
+        unpinned = discover_connectors(runner=lambda a, t: (0, live_like_payload, ""))
+        self.assertTrue(unpinned.discovery_available)
+        self.assertFalse(unpinned.github_configured)
+        self.assertIsNone(unpinned.github_handle)
+        self.assertEqual(unpinned.reason_code, "no_github_connection")
+        self.assertEqual(unpinned.connectors[0].status, "unpinned")
+        self.assertFalse(unpinned.connectors[0].allowed_for_sprite)
+        self.assertEqual(unpinned.connectors[0].reason_code, "unpinned_custom_api")
+
+        # 2. Exact pin matches verified custom_api entry and never leaks gateway URL or raw ID
+        matched = discover_connectors(
+            runner=lambda a, t: (0, live_like_payload, ""),
+            trusted_connector=pin,
+        )
+        self.assertTrue(matched.discovery_available)
+        self.assertTrue(matched.github_configured)
+        self.assertEqual(matched.github_handle.provider, "custom_api")
+        self.assertEqual(matched.github_handle.gateway_base_url, gw_url)
+        self.assertEqual(matched.connectors[0].connection_id_hint, "****Aoqg")
+        self.assertEqual(matched.connectors[0].status, "connected")
+        self.assertTrue(matched.connectors[0].allowed_for_sprite)
+        pub = json.dumps(matched.public_summary())
+        for hidden in (gw_url, "fake-conn-id-Aoqg", "private-manage", "sprite.internal"):
+            self.assertNotIn(hidden, pub)
+
+        # 3. Mismatched id, account name, upstream host, or gateway path all fail closed
+        mismatched_cases = [
+            ("wrong-id", "codelens-github-ro", "api.github.com", "http://sprite.internal/v1/gateway/custom_api/wrong-id"),
+            ("fake-conn-id-Aoqg", "other-name", "api.github.com", gw_url),
+            ("fake-conn-id-Aoqg", "codelens-github-ro", "evil.example", gw_url),
+            ("fake-conn-id-Aoqg", "codelens-github-ro", None, gw_url),
+        ]
+        for cid, acct, host, gurl in mismatched_cases:
+            payload = json.dumps(
+                {
+                    "connections": [
+                        {
+                            "id": cid,
+                            "provider": "custom_api",
+                            "provider_account_name": acct,
+                            "upstream_host": host,
+                            "gateway_base_url": gurl,
+                        }
+                    ]
+                }
+            )
+            res = discover_connectors(runner=lambda a, t, p=payload: (0, p, ""), trusted_connector=pin)
+            self.assertFalse(res.github_configured, (cid, acct, host))
+            self.assertIsNone(res.github_handle)
+            self.assertEqual(res.connectors[0].status, "unpinned")
+            self.assertEqual(res.connectors[0].reason_code, "untrusted_custom_api")
+
+        # Right identity but gateway path points to a different connection ID -> invalid_metadata
+        spoofed_gw = json.dumps(
+            {
+                "connections": [
+                    {
+                        "id": "fake-conn-id-Aoqg",
+                        "provider": "custom_api",
+                        "provider_account_name": "codelens-github-ro",
+                        "upstream_host": "api.github.com",
+                        "gateway_base_url": "http://sprite.internal/v1/gateway/custom_api/other-id",
+                    }
+                ]
+            }
+        )
+        res_spoof = discover_connectors(
+            runner=lambda a, t: (0, spoofed_gw, ""),
+            trusted_connector=pin,
+        )
+        self.assertFalse(res_spoof.github_configured)
+        self.assertEqual(res_spoof.reason_code, "invalid_gateway_metadata")
+        self.assertEqual(res_spoof.connectors[0].status, "invalid_metadata")
+
+        # When a custom_api pin is active, a separate unpinned github OAuth connection is ignored
+        both_payload = json.dumps(
+            {
+                "connections": [
+                    {
+                        "id": "gh-oauth-other",
+                        "provider": "github",
+                        "gateway_base_url": "http://sprite.internal/v1/gateway/github/gh-oauth-other",
+                    }
+                ]
+            }
+        )
+        res_ignored = discover_connectors(
+            runner=lambda a, t: (0, both_payload, ""),
+            trusted_connector=pin,
+        )
+        self.assertFalse(res_ignored.github_configured)
+        self.assertEqual(res_ignored.connectors[0].status, "ignored")
+        self.assertEqual(res_ignored.connectors[0].reason_code, "not_pinned_connector")
+
+        # Restricted pinned custom_api entry reports github_restricted accurately
+        restricted_payload = json.dumps(
+            {
+                "connections": [],
+                "restricted": [
+                    {
+                        "id": "fake-conn-id-Aoqg",
+                        "provider": "custom_api",
+                        "provider_account_name": "codelens-github-ro",
+                        "upstream_host": "api.github.com",
+                    }
+                ],
+            }
+        )
+        res_restr = discover_connectors(
+            runner=lambda a, t: (0, restricted_payload, ""),
+            trusted_connector=pin,
+        )
+        self.assertFalse(res_restr.github_configured)
+        self.assertEqual(res_restr.reason_code, "github_restricted")
+
+        # 4. Invalid pin configs are rejected strictly
+        for bad_pin in (
+            "not-a-dict",
+            {"provider": "github", "connection_id": "abc", "provider_account_name": "n"},
+            {"provider": "custom_api", "connection_id": "../bad", "provider_account_name": "n"},
+            {"provider": "custom_api", "connection_id": "abc", "provider_account_name": ""},
+            {"provider": "custom_api", "connection_id": "abc", "provider_account_name": "n", "extra": 1},
+            {"provider": "custom_api", "connection_id": "abc", "provider_account_name": "n", "upstream_host": "https://api.github.com"},
+            {"provider": "custom_api", "connection_id": "abc", "provider_account_name": "n", "upstream_host": "127.0.0.1"},
+        ):
+            with self.assertRaises(ValueError):
+                build_trusted_connector_pin(bad_pin)
+
+        # 5. agent.py main() loads optional symlink-safe connector_config.json and rejects malformed/symlinked files
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "jobs"
+            bundle_dir = Path(tmp) / "bundle"
+            bundle_dir.mkdir(parents=True)
+            allowlist_file = bundle_dir / "allowed_repos.json"
+            allowlist_file.write_text('{"allowed_repos": ["acme/demo"]}', encoding="utf-8")
+            conn_cfg_file = bundle_dir / "connector_config.json"
+
+            def run_main_disc(task_dict: dict):
+                job_dir = prefix / "cafe12345678"
+                job_dir.mkdir(parents=True, exist_ok=True)
+                task_file = job_dir / "task.json"
+                task_file.write_text(json.dumps(task_dict), encoding="utf-8")
+                buf = io.StringIO()
+                captured_pins: list[TrustedConnectorPin | None] = []
+
+                def fake_disc(*, runner=None, trusted_connector=None):
+                    captured_pins.append(trusted_connector)
+                    return DiscoveryResult(
+                        discovery_available=True,
+                        github_configured=trusted_connector is not None,
+                        connectors=[],
+                        available_providers=["github"],
+                        diagnostic=None,
+                    )
+
+                with patch.object(agent_mod, "_JOB_DIR_PREFIX", prefix), patch.object(
+                    agent_mod, "_ALLOWED_REPOS_PATH", allowlist_file
+                ), patch.object(
+                    agent_mod, "_CONNECTOR_CONFIG_PATH", conn_cfg_file
+                ), patch.object(
+                    agent_mod, "discover_connectors", side_effect=fake_disc
+                ), patch.object(sys, "stdout", buf):
+                    rc = agent_mod.main([str(task_file)])
+                return rc, json.loads(buf.getvalue()), captured_pins
+
+            # Missing connector_config.json -> pin is None
+            rc_none, body_none, pins_none = run_main_disc({"task": "discover_connectors"})
+            self.assertEqual(rc_none, 0)
+            self.assertEqual(pins_none, [None])
+            self.assertFalse(body_none["connector_configured"])
+
+            # task.json cannot inject connector pin
+            rc_inj, _, pins_inj = run_main_disc(
+                {"task": "discover_connectors", "trusted_connector": {"provider": "custom_api"}}
+            )
+            self.assertEqual(rc_inj, 1)
+            self.assertEqual(pins_inj, [])
+
+            # Malformed connector_config.json fails closed before discovery
+            conn_cfg_file.write_text('{"provider": "custom_api", "connection_id": "../bad", "provider_account_name": "x"}', encoding="utf-8")
+            rc_bad, body_bad, pins_bad = run_main_disc({"task": "discover_connectors"})
+            self.assertEqual(rc_bad, 1)
+            self.assertFalse(body_bad["ok"])
+            self.assertEqual(pins_bad, [])
+
+            # Valid connector_config.json passes parsed pin to discover_connectors
+            conn_cfg_file.write_text(
+                json.dumps(
+                    {
+                        "provider": "custom_api",
+                        "connection_id": "fake-conn-id-Aoqg",
+                        "provider_account_name": "codelens-github-ro",
+                        "upstream_host": "api.github.com",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_ok, body_ok, pins_ok = run_main_disc({"task": "discover_connectors"})
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(body_ok["connector_configured"])
+            self.assertEqual(len(pins_ok), 1)
+            self.assertEqual(pins_ok[0], pin)
+            self.assertNotIn("fake-conn-id-Aoqg", repr(pin))
+
+            # Symlinked connector_config.json fails closed before discovery
+            real_lstat = os.lstat
+
+            def fake_lstat_conn_link(path):
+                if Path(path) == conn_cfg_file:
+                    return os.stat_result((_stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                return real_lstat(path)
+
+            with patch.object(os, "lstat", side_effect=fake_lstat_conn_link):
+                rc_sym, body_sym, pins_sym = run_main_disc({"task": "discover_connectors"})
+            self.assertEqual(rc_sym, 1)
+            self.assertFalse(body_sym["ok"])
+            self.assertEqual(pins_sym, [])
+            self.assertIn("regular", body_sym["error"].lower())
 
     def test_phase_7_8_2_fail_closed_allowlist_agent_and_main(self) -> None:
         import io

@@ -34,6 +34,8 @@ if _BUNDLE_PARENT not in sys.path:
 from codelens_agent.connector_discovery import (  # noqa: E402
     CommandRunner,
     DiscoveryResult,
+    TrustedConnectorPin,
+    build_trusted_connector_pin,
     discover_connectors,
 )
 from codelens_agent.static_analyzer import analyze_python_source  # noqa: E402
@@ -56,7 +58,9 @@ GatewayTransport = Callable[[str, float, int], tuple[int, bytes]]
 
 _JOB_DIR_PREFIX = Path("/tmp/codelens_jobs")
 _ALLOWED_REPOS_PATH = Path(__file__).parent / "allowed_repos.json"
+_CONNECTOR_CONFIG_PATH = Path(__file__).parent / "connector_config.json"
 _MAX_ALLOWLIST_BYTES = 8_192
+_MAX_CONNECTOR_CONFIG_BYTES = 4_096
 _HEX_JOB_RE = re.compile(r"^[a-f0-9]{8,64}$")
 _MAX_GATEWAY_JSON_BYTES = 524_288
 _SCHEMELESS_GATEWAY_RE = re.compile(
@@ -214,6 +218,7 @@ def run_task_dict(
     gateway_transport: GatewayTransport | None = None,
     max_runtime_sec: float = MAX_RUNTIME_SEC,
     allowed_repos: tuple[str, ...] | list[str] | frozenset[str] | None = None,
+    trusted_connector: TrustedConnectorPin | None = None,
 ) -> dict[str, Any]:
     """Validate and execute a single bounded static-analysis agent task."""
     deadline = time.monotonic() + min(max(1.0, max_runtime_sec), MAX_RUNTIME_SEC)
@@ -279,7 +284,10 @@ def run_task_dict(
                 "error": sanitize_untrusted_text(str(exc), 200),
             }
 
-    discovery = discover_connectors(runner=connector_runner)
+    discovery = discover_connectors(
+        runner=connector_runner,
+        trusted_connector=trusted_connector,
+    )
     if task == "discover_connectors":
         out = _base_response(task, ok=discovery.discovery_available, discovery=discovery)
         if discovery.truncated:
@@ -654,6 +662,65 @@ def _load_trusted_allowed_repos(
     return tuple(sorted(normalized))
 
 
+def _load_trusted_connector_pin(
+    config_path: Path | None = None,
+) -> TrustedConnectorPin | None:
+    """Load optional agent-side `connector_config.json` safely (missing -> None)."""
+    target = _CONNECTOR_CONFIG_PATH if config_path is None else config_path
+    if not target.is_absolute() or ".." in target.parts:
+        raise ValidationError("Invalid connector configuration path.")
+    try:
+        parent_st = os.lstat(target.parent)
+    except OSError as exc:
+        raise ValidationError("Connector configuration directory is inaccessible.") from exc
+    if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+        raise ValidationError("Connector configuration directory is symlinked or invalid.")
+
+    try:
+        lst = os.lstat(target)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValidationError("Unable to inspect connector configuration.") from exc
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise ValidationError("Connector configuration must be a regular non-symlink file.")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        raise ValidationError("Unable to open connector configuration safely.") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValidationError("Connector configuration is not a regular file.")
+        if (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino):
+            raise ValidationError("Connector configuration changed during validation.")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _MAX_CONNECTOR_CONFIG_BYTES:
+            chunk = os.read(fd, min(4_096, _MAX_CONNECTOR_CONFIG_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > _MAX_CONNECTOR_CONFIG_BYTES:
+            raise ValidationError("Connector configuration exceeded allowed byte size.")
+    finally:
+        os.close(fd)
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValidationError("Connector configuration is malformed JSON.") from exc
+
+    try:
+        return build_trusted_connector_pin(parsed)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 1:
@@ -665,7 +732,12 @@ def main(argv: list[str] | None = None) -> int:
         raw_bytes = _safe_read_task_file(task_path)
         raw_task = json.loads(raw_bytes.decode("utf-8"))
         trusted_allowlist = _load_trusted_allowed_repos()
-        result = run_task_dict(raw_task, allowed_repos=trusted_allowlist)
+        trusted_connector = _load_trusted_connector_pin()
+        result = run_task_dict(
+            raw_task,
+            allowed_repos=trusted_allowlist,
+            trusted_connector=trusted_connector,
+        )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
         result = {
             "ok": False,

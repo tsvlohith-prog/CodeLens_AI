@@ -7,8 +7,13 @@ Rules:
   kills/flags overflowing output explicitly instead of silently parsing
   clipped JSON.
 - Never hardcodes `sprite.internal` or any guessed gateway URL.
-- Validates discovered `gateway_base_url` shape strictly (no userinfo, query,
-  fragment, IP literal, or localhost; must include `/v1/gateway/`).
+- Validates discovered `gateway_base_url` shape strictly (HTTPS required for
+  all hosts except the live-verified exact `http://sprite.internal` host with
+  no port; no userinfo, query, params, fragment, IP literal, or localhost; must
+  include `/v1/gateway/`).
+- Supports optional agent-side pinning of a `custom_api` connector by exact
+  `connection_id`, `provider_account_name`, and optional `upstream_host`;
+  unpinned `custom_api` connections are never selected as the GitHub connector.
 - Keeps `gateway_base_url` strictly inside `InternalConnectorHandle` (`repr=False`);
   `public_summary()` never exposes gateway URLs, manage URLs, setup URLs,
   descriptions, OAuth scopes, or credentials.
@@ -16,6 +21,7 @@ Rules:
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import hmac
 import ipaddress
 import json
 import os
@@ -37,6 +43,11 @@ MAX_CONNECTIONS_SCAN = 50
 MAX_RESTRICTED_SCAN = 50
 MAX_AVAILABLE_SCAN = 500
 _SAFE_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9._\-]{0,47}$")
+_SAFE_CONN_ID_RE = re.compile(r"^[A-Za-z0-9._\-]{1,128}$")
+_SAFE_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)*$"
+)
+_TRUSTED_GATEWAY_HTTP_HOST = "sprite.internal"
 
 CommandRunnerResult = tuple[int, str, str] | tuple[int, str, str, bool]
 CommandRunner = Callable[[list[str], float], CommandRunnerResult]
@@ -226,10 +237,13 @@ def validate_discovered_gateway_url(raw_url: Any) -> str | None:
     """Validate a gateway_base_url returned dynamically by `sprite-env`.
 
     Security rules:
-    - Requires HTTPS (`https://`).
-    - Does NOT invent a Fly.io domain allowlist (live origin still unverified).
-    - Rejects userinfo, query strings, fragments, backslashes, control chars,
-      localhost, alternate/non-public IPv4/IPv6 encodings, and IPv4-mapped IPv6.
+    - Requires HTTPS (`https://`) for all hosts except the live-verified exact
+      in-Sprite gateway host `http://sprite.internal` (no port, no subdomain,
+      no trailing dot, no userinfo).
+    - Does NOT invent a Fly.io domain allowlist for HTTPS origins.
+    - Rejects userinfo, params, query strings, fragments, backslashes, control
+      chars, localhost, alternate/non-public IPv4/IPv6 encodings, and
+      IPv4-mapped IPv6.
     - Requires path to start exactly with `/v1/gateway/` with non-empty suffix
       and no traversal/double-slash/encoded path anomalies.
     """
@@ -243,16 +257,24 @@ def validate_discovered_gateway_url(raw_url: Any) -> str | None:
     ):
         return None
     parsed = urlparse(candidate)
-    if parsed.scheme != "https":
-        return None
     if parsed.username is not None or parsed.password is not None:
         return None
-    if parsed.query or parsed.fragment:
+    if parsed.params or parsed.query or parsed.fragment:
         return None
-    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
-        return None
-    if _is_alternate_ip_hostname(hostname):
+    if parsed.scheme == "http":
+        if (
+            parsed.netloc.lower() != _TRUSTED_GATEWAY_HTTP_HOST
+            or parsed.hostname != _TRUSTED_GATEWAY_HTTP_HOST
+            or parsed.port is not None
+        ):
+            return None
+    elif parsed.scheme == "https":
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+            return None
+        if _is_alternate_ip_hostname(hostname):
+            return None
+    else:
         return None
     path = parsed.path
     if (
@@ -264,6 +286,98 @@ def validate_discovered_gateway_url(raw_url: Any) -> str | None:
     ):
         return None
     return candidate
+
+
+@dataclass(frozen=True)
+class TrustedConnectorPin:
+    """Exact trusted identity pin for a Sprite-side `custom_api` connector."""
+
+    provider: str
+    connection_id: str = field(repr=False)
+    provider_account_name: str
+    upstream_host: str | None = None
+
+
+def build_trusted_connector_pin(raw: Any) -> TrustedConnectorPin:
+    """Validate and construct a `TrustedConnectorPin` strictly (fail-closed)."""
+    if not isinstance(raw, dict):
+        raise ValueError("Connector configuration must be a JSON object.")
+    allowed_keys = {"provider", "connection_id", "provider_account_name", "upstream_host"}
+    required_keys = {"provider", "connection_id", "provider_account_name"}
+    keys = set(raw.keys())
+    if not required_keys.issubset(keys) or not keys.issubset(allowed_keys):
+        raise ValueError("Connector configuration has an invalid schema.")
+
+    provider = raw.get("provider")
+    if not isinstance(provider, str) or provider.strip().lower() != "custom_api":
+        raise ValueError("Connector configuration 'provider' must be 'custom_api'.")
+
+    conn_id = raw.get("connection_id")
+    if not isinstance(conn_id, str):
+        raise ValueError("Connector configuration 'connection_id' must be a string.")
+    conn_id = conn_id.strip()
+    if conn_id in ("", ".", "..") or ".." in conn_id or not _SAFE_CONN_ID_RE.match(conn_id):
+        raise ValueError("Connector configuration 'connection_id' is invalid.")
+
+    acct_name = raw.get("provider_account_name")
+    if not isinstance(acct_name, str):
+        raise ValueError("Connector configuration 'provider_account_name' must be a string.")
+    acct_name = acct_name.strip()
+    if (
+        not acct_name
+        or len(acct_name) > 100
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in acct_name)
+    ):
+        raise ValueError("Connector configuration 'provider_account_name' is invalid.")
+
+    upstream_host: str | None = None
+    if "upstream_host" in raw and raw.get("upstream_host") is not None:
+        raw_host = raw.get("upstream_host")
+        if not isinstance(raw_host, str):
+            raise ValueError("Connector configuration 'upstream_host' must be a string.")
+        cleaned_host = raw_host.strip().lower()
+        if (
+            not cleaned_host
+            or len(cleaned_host) > 253
+            or ".." in cleaned_host
+            or not _SAFE_HOST_RE.match(cleaned_host)
+            or cleaned_host == "localhost"
+            or cleaned_host.endswith(".localhost")
+            or _is_alternate_ip_hostname(cleaned_host)
+        ):
+            raise ValueError("Connector configuration 'upstream_host' is invalid.")
+        upstream_host = cleaned_host
+
+    return TrustedConnectorPin(
+        provider="custom_api",
+        connection_id=conn_id,
+        provider_account_name=acct_name,
+        upstream_host=upstream_host,
+    )
+
+
+def _matches_pinned_custom_api(
+    entry: dict[str, Any],
+    pin: TrustedConnectorPin,
+) -> bool:
+    """Return True iff `entry` matches every configured identity constraint."""
+    raw_id = entry.get("id") or entry.get("connection_id")
+    if not isinstance(raw_id, str):
+        return False
+    entry_id = raw_id.strip()
+    if not hmac.compare_digest(entry_id, pin.connection_id):
+        return False
+
+    raw_acct = entry.get("provider_account_name")
+    if not isinstance(raw_acct, str) or raw_acct.strip() != pin.provider_account_name:
+        return False
+
+    if pin.upstream_host is not None:
+        raw_upstream = entry.get("upstream_host")
+        if not isinstance(raw_upstream, str) or raw_upstream.strip().lower() != pin.upstream_host:
+            return False
+
+    return True
 
 
 @dataclass(frozen=True)
@@ -329,6 +443,7 @@ class DiscoveryResult:
 def discover_connectors(
     *,
     runner: CommandRunner | None = None,
+    trusted_connector: TrustedConnectorPin | None = None,
 ) -> DiscoveryResult:
     """Inspect Sprites connector buckets via `sprite-env connectors list`."""
     exec_fn = runner or _default_command_runner
@@ -470,6 +585,7 @@ def discover_connectors(
     connectors: list[PublicConnectorInfo] = []
     github_handle: InternalConnectorHandle | None = None
     saw_invalid_github_gw = False
+    saw_restricted_target = False
     partial_discovery = False
     truncated = False
     partial_notes: list[str] = []
@@ -490,12 +606,23 @@ def discover_connectors(
             provider = str(entry.get("provider") or "").strip().lower()
             if not provider:
                 continue
-            hint = _mask_connection_id(entry.get("id") or entry.get("connection_id"))
+            raw_entry_id = entry.get("id") or entry.get("connection_id")
+            hint = _mask_connection_id(raw_entry_id)
             gw = validate_discovered_gateway_url(
                 entry.get("gateway_base_url") or entry.get("gateway_url")
             )
             if provider == "github":
-                if gw is not None and github_handle is None:
+                if trusted_connector is not None:
+                    connectors.append(
+                        PublicConnectorInfo(
+                            provider="github",
+                            connection_id_hint=hint,
+                            status="ignored",
+                            allowed_for_sprite=False,
+                            reason_code="not_pinned_connector",
+                        )
+                    )
+                elif gw is not None and github_handle is None:
                     github_handle = InternalConnectorHandle(
                         provider="github",
                         connection_id_hint=hint,
@@ -518,6 +645,51 @@ def discover_connectors(
                             status="invalid_metadata",
                             allowed_for_sprite=False,
                             reason_code="invalid_gateway_metadata",
+                        )
+                    )
+            elif provider == "custom_api":
+                if trusted_connector is not None and _matches_pinned_custom_api(
+                    entry, trusted_connector
+                ):
+                    expected_path = f"/v1/gateway/custom_api/{trusted_connector.connection_id}"
+                    path_ok = gw is not None and urlparse(gw).path == expected_path
+                    if gw is not None and path_ok and github_handle is None:
+                        github_handle = InternalConnectorHandle(
+                            provider="custom_api",
+                            connection_id_hint=hint,
+                            _gateway_base_url=gw,
+                        )
+                        connectors.append(
+                            PublicConnectorInfo(
+                                provider="custom_api",
+                                connection_id_hint=hint,
+                                status="connected",
+                                allowed_for_sprite=True,
+                            )
+                        )
+                    elif not path_ok:
+                        saw_invalid_github_gw = True
+                        connectors.append(
+                            PublicConnectorInfo(
+                                provider="custom_api",
+                                connection_id_hint=hint,
+                                status="invalid_metadata",
+                                allowed_for_sprite=False,
+                                reason_code="invalid_gateway_metadata",
+                            )
+                        )
+                else:
+                    connectors.append(
+                        PublicConnectorInfo(
+                            provider="custom_api",
+                            connection_id_hint=hint,
+                            status="unpinned" if gw else "invalid_metadata",
+                            allowed_for_sprite=False,
+                            reason_code=(
+                                "untrusted_custom_api"
+                                if trusted_connector is not None and gw
+                                else ("unpinned_custom_api" if gw else "invalid_gateway_metadata")
+                            ),
                         )
                     )
             else:
@@ -550,6 +722,14 @@ def discover_connectors(
             provider = str(entry.get("provider") or "").strip().lower()
             if not provider:
                 continue
+            if trusted_connector is None and provider == "github":
+                saw_restricted_target = True
+            elif (
+                trusted_connector is not None
+                and provider == "custom_api"
+                and _matches_pinned_custom_api(entry, trusted_connector)
+            ):
+                saw_restricted_target = True
             connectors.append(
                 PublicConnectorInfo(
                     provider=sanitize_untrusted_text(provider, 48),
@@ -597,7 +777,7 @@ def discover_connectors(
             diagnostic_parts.append(
                 "GitHub connector metadata did not provide a valid gateway URL."
             )
-        elif any(c.provider == "github" and c.status == "restricted" for c in connectors):
+        elif saw_restricted_target:
             reason_code = reason_code or "github_restricted"
             diagnostic_parts.append(
                 "GitHub connector exists but is restricted by access policy for this Sprite."
