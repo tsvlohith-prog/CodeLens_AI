@@ -140,7 +140,7 @@ def root():
     if dist_dir is not None:
         index_file = _resolve_safe_dist_file(dist_dir, "index.html")
         if index_file is not None:
-            return FileResponse(index_file)
+            return FileResponse(index_file, headers={"Cache-Control": "no-store"})
     return {
         "service": APP_NAME,
         "version": APP_VERSION,
@@ -181,4 +181,4 @@ def serve_spa(full_path: str):
     index_file = _resolve_safe_dist_file(dist_dir, "index.html")
     if index_file is None:
         return JSONResponse(status_code=404, content={"detail": "Not found"})
-    return FileResponse(index_file)
+    return FileResponse(index_file, headers={"Cache-Control": "no-store"})
