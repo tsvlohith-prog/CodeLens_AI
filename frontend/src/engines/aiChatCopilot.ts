@@ -216,10 +216,16 @@ export function planCopilotResponse(
     if (assignRe.test(currentCode)) {
       proposed = currentCode.replace(assignRe, `$1${numStr}`);
     } else {
-      // Check common call argument like factorial(4) or fib(5)
+      // Check common call argument like factorial(4) or fib(5) & sync matching f-string label!
       const callRe = new RegExp(`(\\b(?:factorial|fib|fibonacci)\\s*\\(\\s*)(-?\\d+)(\\s*\\))`);
-      if (callRe.test(currentCode)) {
+      const callMatch = currentCode.match(callRe);
+      if (callMatch) {
+        const oldNum = callMatch[2];
         proposed = currentCode.replace(callRe, `$1${numStr}$3`);
+        const labelRe = new RegExp(`(f["'])${oldNum}!(\\s*=)`);
+        proposed = proposed.replace(labelRe, `$1${numStr}!$2`);
+        const fibLabelRe = new RegExp(`(fib\\()${oldNum}(\\))`);
+        proposed = proposed.replace(fibLabelRe, `$1${numStr}$2`);
       }
     }
     if (proposed !== currentCode) {
@@ -238,8 +244,12 @@ export function planCopilotResponse(
   if (factM) {
     const safeN = Math.min(8, Math.max(0, Number(factM[2])));
     const callRe = new RegExp(`(\\b(?:factorial|fib)\\s*\\(\\s*)(\\d+)(\\s*\\))`, 'i');
-    if (callRe.test(currentCode)) {
-      const proposed = currentCode.replace(callRe, `$1${safeN}$3`);
+    const cm = currentCode.match(callRe);
+    if (cm) {
+      const oldNum = cm[2];
+      let proposed = currentCode.replace(callRe, `$1${safeN}$3`);
+      proposed = proposed.replace(new RegExp(`(f["'])${oldNum}!(\\s*=)`), `$1${safeN}!$2`);
+      proposed = proposed.replace(new RegExp(`(fib\\()${oldNum}(\\))`), `$1${safeN}$2`);
       if (proposed !== currentCode) {
         return {
           reply: `Previewing input \`${safeN}\` on the live visualizer first (capped at 8 to keep traces fast). Approve below to modify your code.`,

@@ -28,6 +28,10 @@ export interface LiveTraceResult {
   warnings: string[];
 }
 
+export interface LiveTraceOptions {
+  stdin?: string;
+}
+
 class TraceLimitError extends Error {
   constructor(message: string) {
     super(message);
@@ -45,9 +49,13 @@ class ReturnSignal {
 class BreakSignal {}
 class ContinueSignal {}
 
-function formatValue(val: unknown): SafeValue {
+function formatValue(
+  val: unknown,
+  getObjectId?: (obj: object) => string,
+): SafeValue {
   let type = 'object';
   let repr = '';
+  let objectId: string | undefined;
   if (val === null || val === undefined) {
     type = 'NoneType';
     repr = 'None';
@@ -62,9 +70,11 @@ function formatValue(val: unknown): SafeValue {
     repr = `'${val.replace(/'/g, "\\'")}'`;
   } else if (Array.isArray(val)) {
     type = 'list';
+    if (getObjectId) objectId = getObjectId(val);
     repr = `[${val.slice(0, 20).map((item) => formatValue(item).repr).join(', ')}${val.length > 20 ? ', ...' : ''}]`;
   } else if (typeof val === 'object') {
     type = 'dict';
+    if (getObjectId) objectId = getObjectId(val as object);
     const entries = Object.entries(val as Record<string, unknown>);
     repr = `{${entries.slice(0, 12).map(([k, v]) => `'${k}': ${formatValue(v).repr}`).join(', ')}${entries.length > 12 ? ', ...' : ''}}`;
   } else if (typeof val === 'function') {
@@ -75,7 +85,9 @@ function formatValue(val: unknown): SafeValue {
   if (truncated) {
     repr = `${repr.slice(0, MAX_REPR_CHARS - 3)}...`;
   }
-  return { type, repr, truncated, redacted: false };
+  const out: SafeValue = { type, repr, truncated, redacted: false };
+  if (objectId) out.object_id = objectId;
+  return out;
 }
 
 class TraceRecorder {
@@ -90,6 +102,35 @@ class TraceRecorder {
   private steps = 0;
   private nextFrameId = 1;
   private frames: Array<{ id: number; name: string; locals: Map<string, unknown> }> = [];
+  private stdinLines: string[];
+  private stdinPos = 0;
+  private objectIds = new WeakMap<object, string>();
+  private nextObjId = 1;
+
+  constructor(stdinText = '') {
+    this.stdinLines = stdinText ? stdinText.replace(/\r\n/g, '\n').split('\n') : [];
+  }
+
+  getObjectId(obj: object): string {
+    const existing = this.objectIds.get(obj);
+    if (existing) return existing;
+    const assigned = `obj-${this.nextObjId++}`;
+    this.objectIds.set(obj, assigned);
+    return assigned;
+  }
+
+  fmt(val: unknown): SafeValue {
+    return formatValue(val, (o) => this.getObjectId(o));
+  }
+
+  readStdinLine(): string {
+    if (this.stdinPos >= this.stdinLines.length) {
+      this.warnings.push('stdin reached EOF; returned empty string.');
+      return '';
+    }
+    const line = this.stdinLines[this.stdinPos++];
+    return line;
+  }
 
   get depth(): number {
     return this.frames.length;
@@ -127,7 +168,7 @@ class TraceRecorder {
     this.frames.push(frame);
     const formattedArgs: Record<string, SafeValue> = {};
     for (const [k, v] of Object.entries(args)) {
-      formattedArgs[k] = formatValue(v);
+      formattedArgs[k] = this.fmt(v);
     }
     this.seq += 1;
     this.pushEvent({
@@ -155,7 +196,7 @@ class TraceRecorder {
       function: frame.name,
       frame_id: frame.id,
       depth: this.frames.length + 1,
-      return_value: formatValue(returnValue),
+      return_value: this.fmt(returnValue),
     });
   }
 
@@ -187,7 +228,7 @@ class TraceRecorder {
       }
     }
     const existed = target.locals.has(name);
-    const prev = existed ? formatValue(target.locals.get(name)) : null;
+    const prev = existed ? this.fmt(target.locals.get(name)) : null;
     target.locals.set(name, val);
     this.seq += 1;
     this.pushEvent({
@@ -200,7 +241,7 @@ class TraceRecorder {
       depth: this.frames.indexOf(target) + 1,
       name,
       change_kind: existed ? 'updated' : 'created',
-      value: formatValue(val),
+      value: this.fmt(val),
       previous_value: prev,
     });
   }
@@ -658,8 +699,8 @@ function stripPyTypeHint(param: string): { name: string; defaultExpr?: string } 
   };
 }
 
-function tracePython(sourceCode: string): LiveTraceResult {
-  const rec = new TraceRecorder();
+function tracePython(sourceCode: string, stdinText = ''): LiveTraceResult {
+  const rec = new TraceRecorder(stdinText);
   const funcs = new Map<string, UserFunction>();
 
   // Prepare logical lines (skip blanks/comments; join simple multi-line brackets not needed for starter scripts)
@@ -782,10 +823,28 @@ function tracePython(sourceCode: string): LiveTraceResult {
     if (expr === 'False') return false;
     if (expr === 'None') return null;
 
-    // List literal
+    // List literal or list comprehension `[expr for var in iter (if cond)?]`
     if (expr.startsWith('[') && findMatchingClose(expr, 0, '[', ']') === expr.length - 1) {
       const inner = expr.slice(1, -1).trim();
       if (!inner) return [];
+      const compMatch = inner.match(/^(.+?)\s+for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+?)(?:\s+if\s+(.+))?$/);
+      if (compMatch) {
+        const [, bodyExpr, varName, iterExpr, condExpr] = compMatch;
+        const seq = evalExpr(iterExpr, lineNo);
+        const items = Array.isArray(seq) ? seq : typeof seq === 'string' ? [...seq] : [];
+        const out: unknown[] = [];
+        for (const item of items.slice(0, MAX_LOOP_ITERS)) {
+          const saved = rec.currentFrame?.locals.has(varName);
+          const prevVal = rec.currentFrame?.locals.get(varName);
+          rec.currentFrame?.locals.set(varName, item);
+          if (!condExpr || toBool(evalExpr(condExpr, lineNo))) {
+            out.push(evalExpr(bodyExpr, lineNo));
+          }
+          if (saved) rec.currentFrame?.locals.set(varName, prevVal);
+          else rec.currentFrame?.locals.delete(varName);
+        }
+        return out;
+      }
       return splitTopLevel(inner, ',').filter((p) => p.trim() !== '').map((p) => evalExpr(p, lineNo));
     }
 
@@ -893,7 +952,19 @@ function tracePython(sourceCode: string): LiveTraceResult {
       const objExpr = callee.slice(0, dotIdx).trim();
       const method = callee.slice(dotIdx + 1).trim();
       const obj = evalExpr(objExpr, lineNo);
-      const args = argParts.map((p) => evalExpr(p, lineNo));
+      // Lazy built-in handling for map(int|float|str, seq) before evaluating fn name
+    if (callee === 'map' && argParts.length === 2) {
+      const fnName = argParts[0].trim();
+      const seq = evalExpr(argParts[1], lineNo);
+      if (Array.isArray(seq)) {
+        if (fnName === 'int') return seq.map((x) => parseInt(String(x), 10));
+        if (fnName === 'float') return seq.map((x) => Number(x));
+        if (fnName === 'str') return seq.map((x) => String(x));
+      }
+      return [];
+    }
+
+    const args = argParts.map((p) => evalExpr(p, lineNo));
       if (Array.isArray(obj)) {
         if (method === 'append') {
           obj.push(args[0]);
@@ -905,6 +976,28 @@ function tracePython(sourceCode: string): LiveTraceResult {
           if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(objExpr)) rec.setVar(objExpr, obj, lineNo);
           return popped ?? null;
         }
+        if (method === 'insert') {
+          obj.splice(Number(args[0] ?? 0), 0, args[1]);
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(objExpr)) rec.setVar(objExpr, obj, lineNo);
+          return null;
+        }
+        if (method === 'sort') {
+          obj.sort((a, b) => Number(a) - Number(b));
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(objExpr)) rec.setVar(objExpr, obj, lineNo);
+          return null;
+        }
+        if (method === 'reverse') {
+          obj.reverse();
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(objExpr)) rec.setVar(objExpr, obj, lineNo);
+          return null;
+        }
+      }
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        const recObj = obj as Record<string, unknown>;
+        if (method === 'keys') return Object.keys(recObj);
+        if (method === 'values') return Object.values(recObj);
+        if (method === 'items') return Object.entries(recObj);
+        if (method === 'get') return Object.prototype.hasOwnProperty.call(recObj, String(args[0])) ? recObj[String(args[0])] : (args[1] ?? null);
       }
       if (typeof obj === 'string') {
         if (method === 'upper') return obj.toUpperCase();
@@ -936,6 +1029,18 @@ function tracePython(sourceCode: string): LiveTraceResult {
       }
     }
 
+    // Lazy built-in handling for map(int|float|str, seq) before evaluating fn name
+    if (callee === 'map' && argParts.length === 2) {
+      const fnName = argParts[0].trim();
+      const seq = evalExpr(argParts[1], lineNo);
+      if (Array.isArray(seq)) {
+        if (fnName === 'int') return seq.map((x) => parseInt(String(x), 10));
+        if (fnName === 'float') return seq.map((x) => Number(x));
+        if (fnName === 'str') return seq.map((x) => String(x));
+      }
+      return [];
+    }
+
     const args = argParts.map((p) => evalExpr(p, lineNo));
 
     switch (callee) {
@@ -943,6 +1048,16 @@ function tracePython(sourceCode: string): LiveTraceResult {
         const text = args.map((v) => (typeof v === 'string' ? v : v === null ? 'None' : typeof v === 'boolean' ? (v ? 'True' : 'False') : formatValue(v).repr)).join(' ');
         rec.output(`${text}\n`, lineNo, 'stdout');
         return null;
+      }
+      case 'input': {
+        if (args[0] !== undefined) rec.output(String(args[0]), lineNo, 'stdout');
+        return rec.readStdinLine();
+      }
+      case 'zip': {
+        const arrs = args.filter(Array.isArray) as unknown[][];
+        if (arrs.length === 0) return [];
+        const minLen = Math.min(...arrs.map((a) => a.length));
+        return Array.from({ length: minLen }, (_, idx) => arrs.map((a) => a[idx]));
       }
       case 'len':
         if (Array.isArray(args[0]) || typeof args[0] === 'string') return args[0].length;
@@ -1371,8 +1486,8 @@ function parseCParamName(raw: string): string {
   return toks[toks.length - 1] || '';
 }
 
-function traceCFamily(sourceCode: string, language: TraceLanguage): LiveTraceResult {
-  const rec = new TraceRecorder();
+function traceCFamily(sourceCode: string, language: TraceLanguage, stdinText = ''): LiveTraceResult {
+  const rec = new TraceRecorder(stdinText);
   const funcs = new Map<string, UserFunction>();
   const stmts = parseCStatements(sourceCode);
 
@@ -1511,6 +1626,27 @@ function traceCFamily(sourceCode: string, language: TraceLanguage): LiveTraceRes
   }
 
   function evalCall(callee: string, argParts: string[], lineNo: number): unknown {
+    // Lazy built-in handling for map(int|float|str, seq) before evaluating fn name
+    if (callee === 'map' && argParts.length === 2) {
+      const fnName = argParts[0].trim();
+      const seq = evalExpr(argParts[1], lineNo);
+      if (Array.isArray(seq)) {
+        if (fnName === 'int') return seq.map((x) => parseInt(String(x), 10));
+        if (fnName === 'float') return seq.map((x) => Number(x));
+        if (fnName === 'str') return seq.map((x) => String(x));
+      }
+      return [];
+    }
+
+    if (callee === 'scanf' && argParts.length >= 2) {
+      const fmtStr = String(evalExpr(argParts[0], lineNo));
+      const target = argParts[1].replace(/^&\s*/, '').trim();
+      const rawLine = rec.readStdinLine();
+      const val = /%d|%i|%ld/.test(fmtStr) ? parseInt(rawLine, 10) : /%f|%lf/.test(fmtStr) ? Number(rawLine) : rawLine;
+      rec.setVar(target, Number.isNaN(val) ? 0 : val, lineNo);
+      return 1;
+    }
+
     const args = argParts.map((p) => evalExpr(p, lineNo));
     if (callee === 'console.log' || callee === 'System.out.println') {
       const text = args.map((v) => (typeof v === 'string' ? v : Array.isArray(v) ? JSON.stringify(v) : String(v))).join(' ');
@@ -1525,6 +1661,19 @@ function traceCFamily(sourceCode: string, language: TraceLanguage): LiveTraceRes
       let argIdx = 1;
       const formatted = args[0].replace(/%(d|i|f|s|c|ld|lf)/g, () => String(args[argIdx++] ?? ''));
       rec.output(formatted, lineNo, 'stdout');
+      return null;
+    }
+    if (callee === 'prompt') {
+      if (args[0] !== undefined) rec.output(String(args[0]), lineNo, 'stdout');
+      return rec.readStdinLine();
+    }
+    if (callee === 'swap' && argParts.length === 2) {
+      const aName = argParts[0].trim();
+      const bName = argParts[1].trim();
+      const aVal = rec.getVar(aName).value;
+      const bVal = rec.getVar(bName).value;
+      rec.setVar(aName, bVal, lineNo);
+      rec.setVar(bName, aVal, lineNo);
       return null;
     }
     if (callee === 'Math.floor') return Math.floor(Number(args[0]));
@@ -1575,6 +1724,17 @@ function traceCFamily(sourceCode: string, language: TraceLanguage): LiveTraceRes
         .map((p) => (p === 'std::endl' || p === 'endl' ? '\n' : String(evalExpr(p, lineNo))))
         .join('');
       rec.output(out, lineNo, 'stdout');
+      return;
+    }
+
+    // C++ std::cin >> x >> y
+    if (t.startsWith('std::cin') || t.startsWith('cin')) {
+      const vars = t.split('>>').slice(1).map((v) => v.trim()).filter(Boolean);
+      for (const v of vars) {
+        const raw = rec.readStdinLine().trim();
+        const num = Number(raw);
+        rec.setVar(v, raw !== '' && Number.isFinite(num) ? num : raw, lineNo);
+      }
       return;
     }
 
@@ -1826,16 +1986,18 @@ function traceCFamily(sourceCode: string, language: TraceLanguage): LiveTraceRes
 export function runBrowserLocalTrace(
   sourceCode: string,
   language: TraceLanguage,
+  options: LiveTraceOptions = {},
 ): LiveTraceResult {
+  const stdin = options.stdin ?? '';
   if (!sourceCode.trim()) {
-    const rec = new TraceRecorder();
+    const rec = new TraceRecorder(stdin);
     return {
       session: rec.finalize(language, sourceCode, 'completed', 'empty_program'),
       warnings: ['Program is empty. Write code or load a starter sample first.'],
     };
   }
   if (language === 'python') {
-    return tracePython(sourceCode);
+    return tracePython(sourceCode, stdin);
   }
-  return traceCFamily(sourceCode, language);
+  return traceCFamily(sourceCode, language, stdin);
 }

@@ -111,6 +111,8 @@ export function App() {
   const [latestInvestigation, setLatestInvestigation] =
     useState<AgentInvestigateResponse | null>(null);
   const [flowFile, setFlowFile] = useState<StaticFileAnalysis | null>(null);
+  const [studioStdin, setStudioStdin] = useState<string>('');
+  const [studioActiveLine, setStudioActiveLine] = useState<number | null>(null);
 
   const isDirty = editorCode !== savedCodeSnapshot;
 
@@ -207,12 +209,23 @@ export function App() {
           editorFontSize={editorFontSize}
           editorTheme={editorTheme}
           onChangeEditorTheme={setEditorTheme}
+          stdin={studioStdin}
+          onChangeStdin={setStudioStdin}
+          onActiveLineChange={setStudioActiveLine}
+          onOpenFlowchart={() => navigate('flowchart')}
         />
       ) : null}
 
       {route === 'dsa' ? <DsaLabPage /> : null}
 
-      {route === 'flowchart' ? <FlowchartStudioPage activeFile={flowFile} /> : null}
+      {route === 'flowchart' ? (
+        <FlowchartStudioPage
+          activeFile={flowFile}
+          studioCode={editorCode}
+          studioLanguage={editorLanguage}
+          studioActiveLine={studioActiveLine}
+        />
+      ) : null}
 
       {route === 'ai' ? (
         <AiAssistantPage
@@ -247,6 +260,13 @@ export function App() {
             setLatestInvestigation(inv);
             setFlowFile(inv.result.files_analyzed[0] ?? null);
             navigate('explorer');
+          }}
+          onOpenCustomRun={(run) => {
+            setEditorLanguage(run.language);
+            setEditorCode(run.code);
+            setStudioStdin(run.stdin);
+            setSaveStatus(`Loaded ${run.title}`);
+            navigate('studio');
           }}
         />
       ) : null}

@@ -4,6 +4,7 @@ import { EditorPanel } from '../components/EditorPanel';
 import {
   IconCheck,
   IconClose,
+  IconFlowchart,
   IconInfo,
   IconPlay,
   IconRefresh,
@@ -25,7 +26,9 @@ import type {
   CodeChangeProposal,
   VisualizationAction,
 } from '../engines/aiChatCopilot';
+import { saveCustomRun } from '../engines/customHistoryStore';
 import { runBrowserLocalTrace } from '../engines/liveTracer';
+import { runPyodideTrace } from '../engines/pyodideWorkerClient';
 import {
   fetchMockScenarios,
   fetchTrustedFixtures,
@@ -40,10 +43,11 @@ import {
   type PlaybackSpeed,
 } from '../visualizer/ExecutionTimeline';
 import { MemoryVisualizer } from '../visualizer/MemoryVisualizer';
+import { Stack3DView } from '../visualizer/Stack3DView';
 import { buildStepSnapshots } from '../visualizer/traceState';
 import { VariableInspector } from '../visualizer/VariableInspector';
 
-type InspectorTab = 'variables' | 'stack' | 'memory' | 'console';
+type InspectorTab = 'variables' | 'stack' | 'stack3d' | 'memory' | 'console';
 type TraceSourceKind = 'browser' | 'fixture' | 'mock';
 type EditorViewMode = 'draft' | 'trace';
 
@@ -61,6 +65,10 @@ interface CodeStudioPageProps {
   editorFontSize: number;
   editorTheme: EditorThemeId;
   onChangeEditorTheme: (theme: EditorThemeId) => void;
+  stdin?: string;
+  onChangeStdin?: (next: string) => void;
+  onActiveLineChange?: (line: number | null) => void;
+  onOpenFlowchart?: () => void;
 }
 
 const SPEED_INTERVAL_MS: Record<PlaybackSpeed, number> = {
@@ -98,10 +106,16 @@ export function CodeStudioPage({
   editorFontSize,
   editorTheme,
   onChangeEditorTheme,
+  stdin = '',
+  onChangeStdin,
+  onActiveLineChange,
+  onOpenFlowchart,
 }: CodeStudioPageProps) {
   const [activeTab, setActiveTab] = useState<InspectorTab>('variables');
   const [viewMode, setViewMode] = useState<EditorViewMode>('draft');
   const [chatOpen, setChatOpen] = useState(true);
+  const [stdinOpen, setStdinOpen] = useState(false);
+  const [wasmStatus, setWasmStatus] = useState<string | null>(null);
   const [highlightedVar, setHighlightedVar] = useState<string | null>(null);
 
   // Source selector (default to instant browser-local safe tracer!)
@@ -194,6 +208,10 @@ export function CodeStudioPage({
     totalSteps > 0 ? snapshots[clampedStepIndex] : null;
 
   useEffect(() => {
+    onActiveLineChange?.(currentSnapshot?.activeLine ?? null);
+  }, [currentSnapshot?.activeLine, onActiveLineChange]);
+
+  useEffect(() => {
     if (!isPlaying || totalSteps <= 1) {
       return;
     }
@@ -213,15 +231,62 @@ export function CodeStudioPage({
   const handleTraceOwnCode = useCallback(() => {
     setIsPlaying(false);
     setTraceError(null);
+    setWasmStatus(null);
     setPreviewProposal(null);
-    const traced = runBrowserLocalTrace(code, language);
+    const traced = runBrowserLocalTrace(code, language, { stdin });
     setTraceSession(traced.session);
-    setTraceFilename(
-      `${selectedSample.filename.replace(/\.[^.]+$/, '')}${langConfig.extension}`,
-    );
+    const fname = `${selectedSample.filename.replace(/\.[^.]+$/, '')}${langConfig.extension}`;
+    setTraceFilename(fname);
     setStepIndex(0);
     setViewMode('draft');
-  }, [code, language, langConfig.extension, selectedSample.filename]);
+    saveCustomRun({
+      title: fname,
+      language,
+      executionMode: traced.session.execution_mode,
+      code,
+      stdin,
+      steps: traced.session.events.length,
+      status: traced.session.status,
+      stdoutPreview: traced.session.stdout.trim().replace(/\s+/g, ' ').slice(0, 80),
+    });
+  }, [code, language, langConfig.extension, selectedSample.filename, stdin]);
+
+  const handleRunPyodide = useCallback(async () => {
+    if (language !== 'python') return;
+    setIsPlaying(false);
+    setTraceLoading(true);
+    setTraceError(null);
+    setPreviewProposal(null);
+    setWasmStatus('Starting CPython 3 WebAssembly worker…');
+    try {
+      const session = await runPyodideTrace(code, stdin, (msg) => setWasmStatus(msg));
+      setTraceSession(session);
+      const fname = `${selectedSample.filename.replace(/\.[^.]+$/, '')}.py`;
+      setTraceFilename(fname);
+      setStepIndex(0);
+      setViewMode('draft');
+      setWasmStatus(null);
+      saveCustomRun({
+        title: fname,
+        language: 'python',
+        executionMode: 'pyodide_wasm',
+        code,
+        stdin,
+        steps: session.events.length,
+        status: session.status,
+        stdoutPreview: session.stdout.trim().replace(/\s+/g, ' ').slice(0, 80),
+      });
+    } catch (error) {
+      setWasmStatus(null);
+      setTraceError(
+        error instanceof Error
+          ? `${error.message} (You can still use the instant Browser Tracer.)`
+          : 'CPython WASM failed to start.',
+      );
+    } finally {
+      setTraceLoading(false);
+    }
+  }, [code, language, selectedSample.filename, stdin]);
 
   const handleLoadTrace = async () => {
     if (sourceKind === 'browser') {
@@ -510,14 +575,47 @@ export function CodeStudioPage({
           </div>
 
           {sourceKind === 'browser' ? (
-            <button
-              type="button"
-              className="btn btn--primary btn--sm"
-              onClick={handleTraceOwnCode}
-            >
-              <IconPlay size={14} />
-              <span>Trace Code ({langConfig.shortLabel})</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="btn btn--primary btn--sm"
+                onClick={handleTraceOwnCode}
+                disabled={traceLoading}
+              >
+                <IconPlay size={14} />
+                <span>Trace Code ({langConfig.shortLabel})</span>
+              </button>
+              {language === 'python' ? (
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  onClick={() => void handleRunPyodide()}
+                  disabled={traceLoading}
+                  title="Lazy-load real CPython 3 WebAssembly (full OOP, stdlib, input(), real object IDs)"
+                >
+                  <IconSpark size={14} />
+                  <span>{traceLoading ? 'Loading WASM…' : 'Full Python (WASM)'}</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className={`btn btn--sm${stdinOpen ? ' btn--primary' : ''}`}
+                onClick={() => setStdinOpen((v) => !v)}
+              >
+                stdin
+              </button>
+              {onOpenFlowchart ? (
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  onClick={onOpenFlowchart}
+                  title="Open live control-flow diagram for this code"
+                >
+                  <IconFlowchart size={14} />
+                  <span>Flowchart</span>
+                </button>
+              ) : null}
+            </>
           ) : sourceKind === 'fixture' ? (
             <>
               <label htmlFor="trace-fixture-select" className="sr-only">
@@ -594,7 +692,32 @@ export function CodeStudioPage({
             </>
           )}
 
-          {catalogError && sourceKind !== 'browser' ? (
+          {wasmStatus ? (
+        <div className="notice notice--info" role="status">
+          <IconSpark size={16} />
+          <span>{wasmStatus}</span>
+        </div>
+      ) : null}
+
+      {stdinOpen ? (
+        <div className="stdin-drawer" aria-label="Program stdin input">
+          <div className="toolbar-group" style={{ justifyContent: 'space-between' }}>
+            <span className="stat-label">Standard Input (stdin) — one line per input() / scanf / cin / prompt</span>
+            <button type="button" className="btn btn--ghost btn--sm" onClick={() => setStdinOpen(false)}>
+              Hide
+            </button>
+          </div>
+          <textarea
+            className="stdin-textarea"
+            value={stdin}
+            onChange={(e) => onChangeStdin?.(e.target.value)}
+            placeholder="e.g.&#10;5&#10;10 20 30"
+            aria-label="Program stdin lines"
+          />
+        </div>
+      ) : null}
+
+      {catalogError && sourceKind !== 'browser' ? (
             <button
               type="button"
               className="btn btn--sm"
@@ -612,7 +735,11 @@ export function CodeStudioPage({
               PREVIEWING AI EDIT · {totalSteps} steps
             </span>
           ) : activeSession ? (
-            activeSession.execution_mode === 'browser_local' ? (
+            activeSession.execution_mode === 'pyodide_wasm' ? (
+              <span className="pill pill--ok" role="status">
+                CPYTHON WASM · {totalSteps} steps
+              </span>
+            ) : activeSession.execution_mode === 'browser_local' ? (
               <span className="pill pill--cyan" role="status">
                 BROWSER TRACER · {totalSteps} steps
               </span>
@@ -659,6 +786,31 @@ export function CodeStudioPage({
               <span>Reject</span>
             </button>
           </div>
+        </div>
+      ) : null}
+
+      {wasmStatus ? (
+        <div className="notice notice--info" role="status">
+          <IconSpark size={16} />
+          <span>{wasmStatus}</span>
+        </div>
+      ) : null}
+
+      {stdinOpen ? (
+        <div className="stdin-drawer" aria-label="Program stdin input">
+          <div className="toolbar-group" style={{ justifyContent: 'space-between' }}>
+            <span className="stat-label">Standard Input (stdin) — one line per input() / scanf / cin / prompt</span>
+            <button type="button" className="btn btn--ghost btn--sm" onClick={() => setStdinOpen(false)}>
+              Hide
+            </button>
+          </div>
+          <textarea
+            className="stdin-textarea"
+            value={stdin}
+            onChange={(e) => onChangeStdin?.(e.target.value)}
+            placeholder="e.g.&#10;5&#10;10 20 30"
+            aria-label="Program stdin lines"
+          />
         </div>
       ) : null}
 
@@ -894,6 +1046,15 @@ export function CodeStudioPage({
             <button
               type="button"
               role="tab"
+              aria-selected={activeTab === 'stack3d'}
+              className={`tab-btn${activeTab === 'stack3d' ? ' tab-btn--active' : ''}`}
+              onClick={() => setActiveTab('stack3d')}
+            >
+              3D Stack
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={activeTab === 'memory'}
               className={`tab-btn${activeTab === 'memory' ? ' tab-btn--active' : ''}`}
               onClick={() => setActiveTab('memory')}
@@ -921,6 +1082,10 @@ export function CodeStudioPage({
 
             {activeTab === 'stack' ? (
               <CallStackPanel snapshot={currentSnapshot} />
+            ) : null}
+
+            {activeTab === 'stack3d' ? (
+              <Stack3DView snapshot={currentSnapshot} />
             ) : null}
 
             {activeTab === 'memory' ? (

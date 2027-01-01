@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { planCopilotResponse } from '../src/engines/aiChatCopilot.ts';
+import { buildCodeFlowchart } from '../src/engines/flowchartBuilder.ts';
 import { runBrowserLocalTrace } from '../src/engines/liveTracer.ts';
 import { buildStepSnapshots } from '../src/visualizer/traceState.ts';
 
@@ -166,4 +167,71 @@ test('AI copilot runs visual commands immediately and gates code edits behind pr
   const logEdit = planCopilotResponse('add print for ans', py, 'python', baseSession);
   assert.ok(logEdit.proposal !== null);
   assert.match(logEdit.proposal!.proposedCode, /print\("ans =", ans\)/);
+});
+
+test('U1: stdin, aliasing object_id, comprehensions, dict methods, cin/scanf/swap', () => {
+  const py = `items = [1, 2, 3]
+alias = items
+name = input()
+nums = list(map(int, input().split()))
+doubled = [x * 2 for x in nums if x > 2]
+meta = {'a': 10, 'b': 20}
+print(name, doubled, meta.get('a'), len(meta.keys()))`;
+  const pyRes = runBrowserLocalTrace(py, 'python', { stdin: 'Ada\n1 3 5' });
+  assert.equal(pyRes.session.status, 'completed');
+  assert.equal(pyRes.session.stdout.trim(), 'Ada [6, 10] 10 2');
+  const itemsEv = pyRes.session.events.find((e) => e.type === 'variable_change' && e.name === 'items');
+  const aliasEv = pyRes.session.events.find((e) => e.type === 'variable_change' && e.name === 'alias');
+  assert.ok(itemsEv && itemsEv.type === 'variable_change' && itemsEv.value.object_id);
+  assert.ok(aliasEv && aliasEv.type === 'variable_change' && aliasEv.value.object_id);
+  assert.equal(itemsEv.value.object_id, aliasEv.value.object_id);
+
+  const cppRes = runBrowserLocalTrace(
+    `int main() {
+  int a = 0;
+  int b = 0;
+  std::cin >> a >> b;
+  swap(a, b);
+  std::cout << a << "," << b << std::endl;
+  return 0;
+}`,
+    'cpp',
+    { stdin: '7\n9' },
+  );
+  assert.equal(cppRes.session.status, 'completed');
+  assert.equal(cppRes.session.stdout.trim(), '9,7');
+
+  const cRes = runBrowserLocalTrace(
+    `int main() {
+  int x = 0;
+  scanf("%d", &x);
+  printf("x=%d\\n", x * 3);
+  return 0;
+}`,
+    'c',
+    { stdin: '14' },
+  );
+  assert.equal(cRes.session.status, 'completed');
+  assert.equal(cRes.session.stdout.trim(), 'x=42');
+});
+
+test('U2/U3: CFG flowchart builder and AI f-string label sync', () => {
+  const cfg = buildCodeFlowchart(
+    `def solve(nums):
+    for x in nums:
+        if x > 0:
+            print(x)
+    return 0`,
+    'python',
+  );
+  assert.ok(cfg.nodes.some((n) => n.kind === 'fn' && n.line === 1));
+  assert.ok(cfg.nodes.some((n) => n.kind === 'loop' && n.line === 2));
+  assert.ok(cfg.nodes.some((n) => n.kind === 'cond' && n.line === 3));
+  assert.ok(cfg.nodes.some((n) => n.kind === 'output' && n.line === 4));
+  assert.ok(cfg.edges.some((e) => e.isBackEdge));
+
+  const fact = `def factorial(n: int) -> int:\n    if n <= 1:\n        return 1\n    return n * factorial(n - 1)\nresult = factorial(4)\nprint(f"4! = {result}")`;
+  const prop = planCopilotResponse('Set n to 6', fact, 'python', null);
+  assert.ok(prop.proposal !== null);
+  assert.equal(prop.proposal!.proposedStdout, '6! = 720');
 });

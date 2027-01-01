@@ -96,8 +96,23 @@ export function AiChatPanel({
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [listening, setListening] = useState(false);
+  const [ttsEnabled, setTtsEnabled] = useState(false);
   const [interimText, setInterimText] = useState('');
   const [voiceNote, setVoiceNote] = useState<string | null>(null);
+
+  const speakIfEnabled = (text: string) => {
+    if (!ttsEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text.replace(/[*`#]/g, '').slice(0, 260));
+      utter.rate = 1.05;
+      window.speechSynthesis.speak(utter);
+    } catch {
+      // Ignore synthesis unavailability
+    }
+  };
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -177,12 +192,14 @@ export function AiChatPanel({
       if (explain.suggestions.length > 0) {
         extras.push(`Tip: ${explain.suggestions[0]}`);
       }
+      const replyText = [explain.summary, ...extras].join('\n\n');
+      speakIfEnabled(explain.summary);
       setMessages((prev) => [
         ...prev,
         {
           id: `a-${Date.now().toString(36)}`,
           role: 'assistant',
-          text: [explain.summary, ...extras].join('\n\n'),
+          text: replyText,
           meta: `${explain.active_provider} · ${explain.model} (${explain.latency_ms.toFixed(0)} ms)`,
         },
       ]);
@@ -310,6 +327,14 @@ export function AiChatPanel({
           </div>
         </div>
         <div className="toolbar-group">
+          <button
+            type="button"
+            className={`btn btn--sm${ttsEnabled ? ' btn--primary' : ''}`}
+            onClick={() => setTtsEnabled((v) => !v)}
+            title="Toggle browser voice output (SpeechSynthesis)"
+          >
+            {ttsEnabled ? 'Voice Out: On' : 'Voice Out: Off'}
+          </button>
           <span className="pill pill--cyan">
             {providerLabel ?? 'Deterministic + Live Local'}
           </span>

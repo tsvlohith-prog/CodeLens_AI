@@ -11,7 +11,8 @@ export type ExecutionMode =
   | 'trusted_fixture'
   | 'mock'
   | 'remote_sprites'
-  | 'browser_local';
+  | 'browser_local'
+  | 'pyodide_wasm';
 
 export type TraceLanguage =
   | 'python'
@@ -44,6 +45,7 @@ export interface SafeValue {
   repr: string;
   truncated: boolean;
   redacted: boolean;
+  object_id?: string;
 }
 
 interface BaseTraceEvent {

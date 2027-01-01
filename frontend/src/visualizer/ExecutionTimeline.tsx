@@ -1,5 +1,5 @@
 import { IconPlay, IconRefresh } from '../components/Icons';
-import type { TraceSession } from '../types/trace';
+import type { TraceEvent, TraceSession } from '../types/trace';
 import type { StepSnapshot } from './traceState';
 
 export const PLAYBACK_SPEEDS = [0.5, 1, 2, 4] as const;
@@ -31,11 +31,27 @@ function eventPillClass(type: string): string {
     case 'exception':
       return 'pill pill--err';
     case 'output':
-      return 'pill pill--ok';
     case 'complete':
       return 'pill pill--ok';
     default:
       return 'pill';
+  }
+}
+
+function tickColor(ev: TraceEvent): string {
+  switch (ev.type) {
+    case 'call':
+      return '#60a5fa';
+    case 'return':
+      return '#818cf8';
+    case 'variable_change':
+      return '#22d3ee';
+    case 'output':
+      return '#34d399';
+    case 'exception':
+      return '#f43f5e';
+    default:
+      return '#475569';
   }
 }
 
@@ -57,6 +73,7 @@ export function ExecutionTimeline({
   const hasSteps = totalSteps > 0;
   const atStart = !hasSteps || stepIndex <= 0;
   const atEnd = !hasSteps || stepIndex >= totalSteps - 1;
+  const sparkEvents = session?.events.slice(0, 120) ?? [];
 
   return (
     <section className="panel" aria-label="Execution Time Machine">
@@ -64,8 +81,8 @@ export function ExecutionTimeline({
         <div>
           <h2 className="panel-title">Execution Time Machine</h2>
           <p className="panel-subtitle">
-            Step backward and forward through recorded events without rerunning
-            the program. Shortcuts: ←/→ step, Space play/pause, Home/End jump.
+            Scrub smoothly through recorded steps, click any event tick, or use
+            ←/→, Space, Home/End.
           </p>
         </div>
 
@@ -74,7 +91,9 @@ export function ExecutionTimeline({
             <span className="pill pill--warn">PREVIEWING AI CHANGE</span>
           ) : null}
           {session ? (
-            session.execution_mode === 'browser_local' ? (
+            session.execution_mode === 'pyodide_wasm' ? (
+              <span className="pill pill--ok">CPYTHON WASM · REAL</span>
+            ) : session.execution_mode === 'browser_local' ? (
               <span className="pill pill--cyan">
                 BROWSER TRACER · {session.language.toUpperCase()}
               </span>
@@ -170,6 +189,35 @@ export function ExecutionTimeline({
           ) : null}
         </div>
       </div>
+
+      {/* Color-coded event density sparkline bar */}
+      {sparkEvents.length > 1 ? (
+        <div
+          className="timeline-sparkline"
+          role="group"
+          aria-label="Event density sparkline"
+        >
+          {sparkEvents.map((ev, idx) => {
+            const mappedIdx = Math.round(
+              (idx / Math.max(1, sparkEvents.length - 1)) * Math.max(0, totalSteps - 1),
+            );
+            const active =
+              stepIndex === mappedIdx ||
+              (totalSteps <= 120 && idx === stepIndex);
+            return (
+              <button
+                key={`sp-${ev.seq}`}
+                type="button"
+                className={`spark-tick${active ? ' spark-tick--active' : ''}`}
+                style={{ backgroundColor: tickColor(ev) }}
+                title={`Step ${mappedIdx + 1}: ${ev.type}${ev.line ? ` (L${ev.line})` : ''}`}
+                onClick={() => onSeek(mappedIdx)}
+                aria-label={`Jump to ${ev.type} event at step ${mappedIdx + 1}`}
+              />
+            );
+          })}
+        </div>
+      ) : null}
 
       <div className="viz-slider-row">
         <label htmlFor="timeline-step-slider" className="sr-only">
