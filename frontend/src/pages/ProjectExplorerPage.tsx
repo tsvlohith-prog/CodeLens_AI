@@ -305,7 +305,7 @@ export function ProjectExplorerPage() {
 
   const canUseRemoteAgent = Boolean(
     agentStatus?.sprites_enabled &&
-      agentStatus.token_configured &&
+      (agentStatus.token_configured || agentStatus.demo_mode) &&
       agentStatus.sprite_configured,
   );
   const canInvestigate = Boolean(
@@ -425,7 +425,7 @@ export function ProjectExplorerPage() {
         <div className="notice notice--info" role="status">
           <IconShield size={16} />
           <span>
-            Approved repositories:{' '}
+            {agentStatus.demo_mode ? 'Public read-only demo · approved repository: ' : 'Approved repositories: '}
             <span className="mono">{agentStatus.allowed_repos.join(', ')}</span>
           </span>
         </div>

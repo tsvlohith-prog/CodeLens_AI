@@ -10,9 +10,6 @@ import re
 import time
 from typing import Any
 
-from google import genai
-from google.genai import errors as genai_errors
-
 from app.services.ai.base import (
     AIProvider,
     AIProviderError,
@@ -72,7 +69,9 @@ def validate_gemini_model_id(model_id: str) -> str:
     return cleaned
 
 
-def _default_client_factory(api_key: str, timeout_sec: float) -> genai.Client:
+def _default_client_factory(api_key: str, timeout_sec: float) -> Any:
+    from google import genai
+
     return genai.Client(
         api_key=api_key,
         http_options={
@@ -264,7 +263,12 @@ class GeminiProvider(AIProvider):
                 retryable=True,
             )
 
-        if isinstance(exc, genai_errors.APIError):
+        try:
+            from google.genai import errors as genai_errors
+        except ImportError:
+            genai_errors = None
+
+        if genai_errors is not None and isinstance(exc, genai_errors.APIError):
             status = getattr(exc, "code", None)
             if not isinstance(status, int):
                 status = 502

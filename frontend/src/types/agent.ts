@@ -23,6 +23,7 @@ export interface AgentStatusResponse {
   connector_configured: boolean;
   allowlist_configured: boolean;
   allowed_repos: string[];
+  demo_mode: boolean;
   arbitrary_remote_exec_enabled: false;
   static_analysis_only: true;
   api_version: string;
@@ -437,6 +438,7 @@ export function validateAgentStatusResponse(payload: unknown): AgentStatusRespon
   const allowlistConfigured =
     typeof payload.allowlist_configured === 'boolean' ? payload.allowlist_configured : false;
   const allowedRepos = isStringArray(payload.allowed_repos) ? payload.allowed_repos : [];
+  const demoMode = typeof payload.demo_mode === 'boolean' ? payload.demo_mode : false;
   return {
     deployment_scope: 'single_user_local_dev',
     sprites_enabled: payload.sprites_enabled,
@@ -445,6 +447,7 @@ export function validateAgentStatusResponse(payload: unknown): AgentStatusRespon
     connector_configured: payload.connector_configured,
     allowlist_configured: allowlistConfigured,
     allowed_repos: allowedRepos,
+    demo_mode: demoMode,
     arbitrary_remote_exec_enabled: false,
     static_analysis_only: true,
     api_version: payload.api_version,

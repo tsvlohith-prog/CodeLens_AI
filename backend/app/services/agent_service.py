@@ -9,25 +9,33 @@ Security rules:
   optionally passing summarized static metadata to Phase 6 `AIProviderManager`.
 """
 
+from collections import deque
+from collections.abc import Callable
 import json
+import os
+from pathlib import Path
 import re
+import stat
 import threading
+import time
 from typing import Any
 from uuid import uuid4
 
 from pydantic import ValidationError as PydanticValidationError
 
-from app.config import get_sprites_runtime_config
+from app.config import get_sprites_runtime_config, is_demo_mode
 from app.schemas.agent import (
     AgentConnectorsResponse,
     AgentInvestigateRequest,
     AgentInvestigateResponse,
     AgentStatusResponse,
+    ConnectorSummary,
     RepoInvestigationResult,
 )
 from app.services.ai.base import AIProviderError, redact_secrets
 from app.services.ai.manager import AIProviderManager
 from app.services.ai.schemas import AIExplainRequest
+from app.services.execution.local_agent_adapter import LocalTrustedAgentAdapter
 from app.services.execution.sprites_adapter import SpritesExecutionAdapter
 from app.services.execution.sprites_errors import (
     SpritesError,
@@ -61,6 +69,9 @@ _BLOCKED_KEY_PARTS = (
 )
 _MAX_TASK_PAYLOAD_BYTES = 32_768
 _OWNER_REPO_BAD = ("..", ".")
+_DEMO_RATE_LIMIT_MAX = 6
+_DEMO_RATE_LIMIT_WINDOW_SEC = 60.0
+_DEMO_CACHE_TTL_SEC = 120.0
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -171,14 +182,74 @@ class AgentService:
     def __init__(
         self,
         *,
-        adapter: SpritesExecutionAdapter | None = None,
+        adapter: Any | None = None,
         ai_manager: AIProviderManager | None = None,
+        demo_mode_provider: Callable[[], bool] = is_demo_mode,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._adapter = adapter or SpritesExecutionAdapter()
+        self._explicit_adapter = adapter
+        self._remote_adapter = adapter or SpritesExecutionAdapter()
+        self._local_adapter = LocalTrustedAgentAdapter()
         self._ai_manager = ai_manager
+        self._demo_mode_provider = demo_mode_provider
+        self._clock = clock
         self._job_semaphore = threading.Semaphore(1)
         self._busy_lock = threading.Lock()
         self._busy = False
+        self._demo_lock = threading.Lock()
+        self._demo_timestamps: deque[float] = deque()
+        self._demo_cache: dict[tuple[Any, ...], tuple[float, AgentInvestigateResponse]] = {}
+
+    def _active_adapter(self) -> Any:
+        if self._explicit_adapter is not None:
+            return self._explicit_adapter
+        if self._demo_mode_provider():
+            return self._local_adapter
+        return self._remote_adapter
+
+    def _local_agent_available(self, agent_path: str | None) -> bool:
+        if not agent_path:
+            return False
+        p = Path(agent_path)
+        if not p.is_absolute() or ".." in p.parts:
+            return False
+        try:
+            st = os.lstat(p)
+            return not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode)
+        except OSError:
+            return False
+
+    def _strip_hints_for_demo(self, result: RepoInvestigationResult) -> RepoInvestigationResult:
+        if not self._demo_mode_provider():
+            return result
+        return result.model_copy(
+            update={
+                "connectors": [
+                    ConnectorSummary(
+                        provider=c.provider,
+                        connection_id_hint=None,
+                        status=c.status,
+                        allowed_for_sprite=c.allowed_for_sprite,
+                        reason_code=c.reason_code,
+                    )
+                    for c in result.connectors
+                ]
+            }
+        )
+
+    def _enforce_demo_rate_limit(self) -> None:
+        now = self._clock()
+        with self._demo_lock:
+            while self._demo_timestamps and (now - self._demo_timestamps[0]) > _DEMO_RATE_LIMIT_WINDOW_SEC:
+                self._demo_timestamps.popleft()
+            if len(self._demo_timestamps) >= _DEMO_RATE_LIMIT_MAX:
+                raise SpritesError(
+                    "Demo rate limit reached. Please wait a moment and try again.",
+                    code="demo_rate_limited",
+                    status_code=429,
+                    retryable=True,
+                )
+            self._demo_timestamps.append(now)
 
     def _is_busy(self) -> bool:
         with self._busy_lock:
@@ -193,6 +264,13 @@ class AgentService:
                 code="invalid_sprites_config",
                 status_code=500,
             ) from exc
+        if self._demo_mode_provider():
+            if self._explicit_adapter is None and not self._local_agent_available(cfg.agent_path):
+                raise SpritesUnavailableError(
+                    "Trusted static-analysis agent bundle is unavailable.",
+                    code="agent_bundle_unavailable",
+                )
+            return cfg
         if not cfg.enabled:
             raise SpritesUnavailableError(
                 "Sprites static-analysis agent is disabled (SPRITES_ENABLED=false).",
@@ -211,6 +289,7 @@ class AgentService:
         return cfg
 
     def get_status(self) -> AgentStatusResponse:
+        demo_mode = self._demo_mode_provider()
         try:
             cfg = get_sprites_runtime_config()
         except ValueError:
@@ -221,11 +300,37 @@ class AgentService:
                 connector_configured=False,
                 allowlist_configured=False,
                 allowed_repos=[],
+                demo_mode=demo_mode,
                 busy=self._is_busy(),
                 message=(
                     "Sprites configuration is invalid (check SPRITES_API_BASE_URL "
                     "and SPRITES_ALLOWED_REPOS on the backend)."
                 ),
+            )
+        if demo_mode:
+            agent_ready = self._explicit_adapter is not None or self._local_agent_available(
+                cfg.agent_path
+            )
+            if not agent_ready:
+                msg = "Demo mode active, but trusted agent bundle was not found."
+            elif not cfg.allowed_repos:
+                msg = "Demo mode active, but SPRITES_ALLOWED_REPOS is not configured."
+            else:
+                msg = (
+                    "Public read-only demo active (deterministic AI only; zero "
+                    "repository code execution; no Fly.io token stored in VM)."
+                )
+            return AgentStatusResponse(
+                sprites_enabled=agent_ready,
+                token_configured=False,
+                sprite_configured=agent_ready,
+                connector_configured=False,
+                allowlist_configured=bool(cfg.allowed_repos),
+                allowed_repos=list(cfg.allowed_repos),
+                demo_mode=True,
+                api_version=cfg.api_version,
+                busy=self._is_busy(),
+                message=msg,
             )
         if not cfg.enabled:
             msg = "Sprites agent is disabled (SPRITES_ENABLED=false). No Sprite will be started."
@@ -248,6 +353,7 @@ class AgentService:
             connector_configured=False,
             allowlist_configured=bool(cfg.allowed_repos),
             allowed_repos=list(cfg.allowed_repos),
+            demo_mode=False,
             api_version=cfg.api_version,
             busy=self._is_busy(),
             message=msg,
@@ -288,8 +394,9 @@ class AgentService:
                     status_code=413,
                 )
 
+            adapter = self._active_adapter()
             try:
-                exec_result = self._adapter.run_trusted_agent_task(
+                exec_result = adapter.run_trusted_agent_task(
                     job_id=job_id,
                     task_payload_bytes=payload_bytes,
                     runtime_config=cfg,
@@ -297,11 +404,11 @@ class AgentService:
             except (SpritesRequestTimeoutError, SpritesExecTimeoutError) as exc:
                 session_id = getattr(exc, "session_id", None)
                 if not session_id:
-                    get_sess = getattr(self._adapter, "get_active_agent_session", None)
+                    get_sess = getattr(adapter, "get_active_agent_session", None)
                     if callable(get_sess):
                         session_id = get_sess(job_id)
                 if isinstance(session_id, str) and session_id.strip():
-                    cancel_fn = getattr(self._adapter, "cancel_agent_session", None)
+                    cancel_fn = getattr(adapter, "cancel_agent_session", None)
                     if callable(cancel_fn):
                         try:
                             cancel_fn(session_id.strip())
@@ -331,7 +438,7 @@ class AgentService:
                     known_secrets=(token,),
                 ) from exc
 
-            return job_id, validated
+            return job_id, self._strip_hints_for_demo(validated)
         finally:
             with self._busy_lock:
                 self._busy = False
@@ -385,6 +492,24 @@ class AgentService:
         _validate_request_paths(request)
         cfg = self._require_sprites_ready()
         _enforce_repo_allowlist(request.owner, request.repo, cfg.allowed_repos)
+        demo_mode = self._demo_mode_provider()
+        effective_ai_mode = "deterministic" if demo_mode else request.ai_mode_override
+        cache_key = (
+            request.task,
+            request.owner.strip().lower(),
+            request.repo.strip().lower(),
+            (request.ref or "").strip() or None,
+            request.target_path,
+            request.max_files,
+            bool(request.include_ai_explanation),
+        )
+        if demo_mode:
+            now = self._clock()
+            with self._demo_lock:
+                cached = self._demo_cache.get(cache_key)
+                if cached is not None and (now - cached[0]) <= _DEMO_CACHE_TTL_SEC:
+                    return cached[1]
+            self._enforce_demo_rate_limit()
         task_payload: dict[str, Any] = {
             "task": request.task,
             "owner": request.owner,
@@ -448,14 +573,18 @@ class AgentService:
                         task="question",
                         question=question,
                         source_code=summary_json[:12_000],
-                        mode_override=request.ai_mode_override,
+                        mode_override=effective_ai_mode,
                     )
                 )
             except AIProviderError as exc:
                 result.warnings.append(f"AI explanation unavailable: {exc.message}")
 
-        return AgentInvestigateResponse(
+        response = AgentInvestigateResponse(
             job_id=job_id,
             result=result,
             ai_explanation=ai_explanation,
         )
+        if demo_mode:
+            with self._demo_lock:
+                self._demo_cache[cache_key] = (self._clock(), response)
+        return response

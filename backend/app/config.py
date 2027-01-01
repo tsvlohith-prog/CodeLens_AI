@@ -39,6 +39,19 @@ def _parse_bool(value: str | None, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def is_demo_mode() -> bool:
+    """Return True when running in hardened public-demo mode (default False)."""
+    return _parse_bool(os.getenv("CODELENS_DEMO_MODE"), False)
+
+
+def get_frontend_dist_dir() -> Path | None:
+    """Return configured built frontend dist directory for same-origin serving."""
+    raw = os.getenv("FRONTEND_DIST_DIR", "").strip()
+    if not raw:
+        return None
+    return Path(raw)
+
+
 def _parse_int(value: str | None, default: int, *, minimum: int, maximum: int) -> int:
     if value is None:
         return default

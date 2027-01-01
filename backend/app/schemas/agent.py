@@ -39,6 +39,7 @@ class AgentStatusResponse(BaseModel):
     connector_configured: bool = False
     allowlist_configured: bool = False
     allowed_repos: list[str] = Field(default_factory=list)
+    demo_mode: bool = False
     arbitrary_remote_exec_enabled: Literal[False] = False
     static_analysis_only: Literal[True] = True
     api_version: str = "2026-12-01"
