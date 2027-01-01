@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AiChatPanel } from '../components/AiChatPanel';
 import { EditorPanel } from '../components/EditorPanel';
 import {
-  IconBug,
+  IconCheck,
+  IconClose,
   IconInfo,
   IconPlay,
   IconRefresh,
@@ -9,12 +11,21 @@ import {
 } from '../components/Icons';
 import { PageHeader } from '../components/PageHeader';
 import { SAMPLE_PROGRAMS, type SampleProgram } from '../data/samples';
-import { EDITOR_LANGUAGES } from '../editor/languages';
+import {
+  EDITOR_LANGUAGES,
+  getLanguageConfig,
+  type EditorLanguageId,
+} from '../editor/languages';
 import {
   EDITOR_THEMES,
   isEditorThemeId,
   type EditorThemeId,
 } from '../editor/themes';
+import type {
+  CodeChangeProposal,
+  VisualizationAction,
+} from '../engines/aiChatCopilot';
+import { runBrowserLocalTrace } from '../engines/liveTracer';
 import {
   fetchMockScenarios,
   fetchTrustedFixtures,
@@ -33,11 +44,13 @@ import { buildStepSnapshots } from '../visualizer/traceState';
 import { VariableInspector } from '../visualizer/VariableInspector';
 
 type InspectorTab = 'variables' | 'stack' | 'memory' | 'console';
-type TraceSourceKind = 'fixture' | 'mock';
+type TraceSourceKind = 'browser' | 'fixture' | 'mock';
 type EditorViewMode = 'draft' | 'trace';
 
 interface CodeStudioPageProps {
   selectedSample: SampleProgram;
+  language: EditorLanguageId;
+  onChangeLanguage: (nextLang: EditorLanguageId) => void;
   code: string;
   dirty: boolean;
   saveStatus: string | null;
@@ -73,6 +86,8 @@ function isEditableKeyboardTarget(target: EventTarget | null): boolean {
 
 export function CodeStudioPage({
   selectedSample,
+  language,
+  onChangeLanguage,
   code,
   dirty,
   saveStatus,
@@ -86,9 +101,11 @@ export function CodeStudioPage({
 }: CodeStudioPageProps) {
   const [activeTab, setActiveTab] = useState<InspectorTab>('variables');
   const [viewMode, setViewMode] = useState<EditorViewMode>('draft');
+  const [chatOpen, setChatOpen] = useState(true);
+  const [highlightedVar, setHighlightedVar] = useState<string | null>(null);
 
-  // Trusted fixture & mock scenario catalogs loaded from Phase 3 backend
-  const [sourceKind, setSourceKind] = useState<TraceSourceKind>('fixture');
+  // Source selector (default to instant browser-local safe tracer!)
+  const [sourceKind, setSourceKind] = useState<TraceSourceKind>('browser');
   const [fixtures, setFixtures] = useState<FixtureSummary[]>([]);
   const [mockScenarios, setMockScenarios] = useState<string[]>([]);
   const [selectedFixtureId, setSelectedFixtureId] = useState('');
@@ -96,9 +113,11 @@ export function CodeStudioPage({
   const [catalogLoading, setCatalogLoading] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
-  // Active trace session & Time Machine state
+  // Active trace session & AI visualization-first preview proposal
   const [traceSession, setTraceSession] = useState<TraceSession | null>(null);
-  const [traceFilename, setTraceFilename] = useState('trace.py');
+  const [previewProposal, setPreviewProposal] =
+    useState<CodeChangeProposal | null>(null);
+  const [traceFilename, setTraceFilename] = useState(selectedSample.filename);
   const [traceLoading, setTraceLoading] = useState(false);
   const [traceError, setTraceError] = useState<string | null>(null);
   const [stepIndex, setStepIndex] = useState(0);
@@ -106,6 +125,8 @@ export function CodeStudioPage({
   const [speed, setSpeed] = useState<PlaybackSpeed>(1);
 
   const traceAbortRef = useRef<AbortController | null>(null);
+  const activeSession = previewProposal?.previewSession ?? traceSession;
+  const langConfig = getLanguageConfig(language);
 
   const loadCatalogs = useCallback(async (signal?: AbortSignal) => {
     setCatalogLoading(true);
@@ -163,8 +184,8 @@ export function CodeStudioPage({
   }, [loadCatalogs]);
 
   const snapshots = useMemo(
-    () => (traceSession ? buildStepSnapshots(traceSession) : []),
-    [traceSession],
+    () => (activeSession ? buildStepSnapshots(activeSession) : []),
+    [activeSession],
   );
   const totalSteps = snapshots.length;
   const clampedStepIndex =
@@ -172,7 +193,6 @@ export function CodeStudioPage({
   const currentSnapshot =
     totalSteps > 0 ? snapshots[clampedStepIndex] : null;
 
-  // Automatic playback timer; stops cleanly at final step
   useEffect(() => {
     if (!isPlaying || totalSteps <= 1) {
       return;
@@ -190,7 +210,25 @@ export function CodeStudioPage({
     return () => window.clearInterval(intervalId);
   }, [isPlaying, speed, totalSteps]);
 
+  const handleTraceOwnCode = useCallback(() => {
+    setIsPlaying(false);
+    setTraceError(null);
+    setPreviewProposal(null);
+    const traced = runBrowserLocalTrace(code, language);
+    setTraceSession(traced.session);
+    setTraceFilename(
+      `${selectedSample.filename.replace(/\.[^.]+$/, '')}${langConfig.extension}`,
+    );
+    setStepIndex(0);
+    setViewMode('draft');
+  }, [code, language, langConfig.extension, selectedSample.filename]);
+
   const handleLoadTrace = async () => {
+    if (sourceKind === 'browser') {
+      handleTraceOwnCode();
+      return;
+    }
+
     traceAbortRef.current?.abort();
     const controller = new AbortController();
     traceAbortRef.current = controller;
@@ -198,6 +236,7 @@ export function CodeStudioPage({
     setIsPlaying(false);
     setTraceLoading(true);
     setTraceError(null);
+    setPreviewProposal(null);
 
     try {
       if (sourceKind === 'fixture') {
@@ -208,9 +247,7 @@ export function CodeStudioPage({
           selectedFixtureId,
           controller.signal,
         );
-        if (controller.signal.aborted) {
-          return;
-        }
+        if (controller.signal.aborted) return;
         const meta = fixtures.find((f) => f.fixture_id === selectedFixtureId);
         setTraceSession(session);
         setTraceFilename(meta?.filename ?? `${selectedFixtureId}.py`);
@@ -222,9 +259,7 @@ export function CodeStudioPage({
           selectedMockScenario,
           controller.signal,
         );
-        if (controller.signal.aborted) {
-          return;
-        }
+        if (controller.signal.aborted) return;
         setTraceSession(session);
         setTraceFilename(`${selectedMockScenario}_simulated.py`);
       }
@@ -232,9 +267,7 @@ export function CodeStudioPage({
       setStepIndex(0);
       setViewMode('trace');
     } catch (error) {
-      if (controller.signal.aborted) {
-        return;
-      }
+      if (controller.signal.aborted) return;
       setTraceSession(null);
       setStepIndex(0);
       setTraceError(
@@ -263,9 +296,7 @@ export function CodeStudioPage({
   }, []);
 
   const handleTogglePlay = useCallback(() => {
-    if (totalSteps <= 1) {
-      return;
-    }
+    if (totalSteps <= 1) return;
     setIsPlaying((prev) => {
       if (!prev && clampedStepIndex >= totalSteps - 1) {
         setStepIndex(0);
@@ -282,11 +313,76 @@ export function CodeStudioPage({
     [totalSteps],
   );
 
-  // Timeline keyboard shortcuts (ignored when typing inside inputs or Monaco)
+  // Execute immediate visualization commands from the AI Voice/Text Copilot
+  const handleVisualActions = useCallback(
+    (actions: VisualizationAction[]) => {
+      for (const action of actions) {
+        switch (action.type) {
+          case 'play':
+            if (totalSteps > 1) setIsPlaying(true);
+            break;
+          case 'pause':
+            setIsPlaying(false);
+            break;
+          case 'reset':
+            setIsPlaying(false);
+            setStepIndex(0);
+            break;
+          case 'prev':
+            setIsPlaying(false);
+            setStepIndex((p) => Math.max(0, p - 1));
+            break;
+          case 'next':
+            setIsPlaying(false);
+            setStepIndex((p) => Math.min(Math.max(0, totalSteps - 1), p + 1));
+            break;
+          case 'seek':
+            setIsPlaying(false);
+            setStepIndex(
+              Math.min(Math.max(0, action.stepIndex), Math.max(0, totalSteps - 1)),
+            );
+            break;
+          case 'speed':
+            setSpeed(action.speed);
+            break;
+          case 'focus_variable':
+            setHighlightedVar(action.name);
+            break;
+          case 'tab':
+            setActiveTab(action.tab);
+            break;
+        }
+      }
+    },
+    [totalSteps],
+  );
+
+  const handlePreviewProposal = useCallback((proposal: CodeChangeProposal) => {
+    setIsPlaying(false);
+    setPreviewProposal(proposal);
+    setStepIndex(0);
+    setViewMode('draft');
+  }, []);
+
+  const handleApplyProposal = useCallback(
+    (proposal: CodeChangeProposal) => {
+      onChangeLanguage(proposal.proposedLanguage);
+      onChangeCode(proposal.proposedCode);
+      setTraceSession(proposal.previewSession);
+      setPreviewProposal(null);
+      setStepIndex(0);
+      setViewMode('draft');
+    },
+    [onChangeCode, onChangeLanguage],
+  );
+
+  const handleRejectProposal = useCallback(() => {
+    setPreviewProposal(null);
+    setStepIndex(0);
+  }, []);
+
   useEffect(() => {
-    if (totalSteps === 0) {
-      return;
-    }
+    if (totalSteps === 0) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         event.ctrlKey ||
@@ -330,14 +426,17 @@ export function CodeStudioPage({
     );
     const nextIndex = (currentIndex + 1) % SAMPLE_PROGRAMS.length;
     onSelectSample(SAMPLE_PROGRAMS[nextIndex]);
+    setPreviewProposal(null);
     setViewMode('draft');
   };
 
-  const traceSourceCode = traceSession?.source_code ?? null;
+  const traceSourceCode = activeSession?.source_code ?? null;
   const showingTraceSource =
-    viewMode === 'trace' && traceSession !== null && traceSourceCode !== null;
+    viewMode === 'trace' && activeSession !== null && traceSourceCode !== null;
   const draftDiffersFromTrace =
-    traceSourceCode !== null && code.trim() !== traceSourceCode.trim();
+    traceSession?.source_code !== null &&
+    traceSession?.source_code !== undefined &&
+    code.trim() !== traceSession.source_code.trim();
 
   const topFrame =
     currentSnapshot && currentSnapshot.frames.length > 0
@@ -358,18 +457,28 @@ export function CodeStudioPage({
     <div className="stack">
       <PageHeader
         title="Code Studio"
-        badge="Phase 4 · Interactive Visualizer"
-        subtitle="Edit Python in Monaco Editor and step through real Phase 3 trusted fixture traces or clearly labeled simulated mock traces."
+        badge="6 Languages · Live Tracer · Voice AI"
+        subtitle="Write Python, JavaScript, TypeScript, Java, C, or C++ and trace it live in your browser, or load a trusted Phase 3 fixture trace."
+        actions={
+          <button
+            type="button"
+            className={`btn${chatOpen ? ' btn--primary' : ''}`}
+            onClick={() => setChatOpen((prev) => !prev)}
+          >
+            <IconSpark size={14} />
+            <span>{chatOpen ? 'Hide AI Voice Chat' : 'AI Voice Chat'}</span>
+          </button>
+        }
       />
 
       <div className="notice notice--info" role="note">
         <IconInfo size={17} />
         <span>
-          <strong>Safe execution boundary:</strong> Arbitrary Monaco editor code
-          is <strong>never executed locally</strong>. Load an allowlisted{' '}
-          <strong>trusted fixture</strong> for real{' '}
-          <span className="mono">sys.settrace</span> events, or a{' '}
-          <strong>simulated mock</strong> scenario.
+          <strong>Safe execution boundary:</strong> Your custom code runs inside
+          a zero-<span className="mono">eval</span>, bounded{' '}
+          <strong>Browser-Local Step Tracer</strong> (never sent to the backend
+          or Sprite connector). Switch to <strong>Trusted Fixture</strong> for
+          CPython <span className="mono">sys.settrace</span> traces.
         </span>
       </div>
 
@@ -377,6 +486,13 @@ export function CodeStudioPage({
       <section className="panel viz-loader-bar" aria-label="Trace source loader">
         <div className="toolbar-group">
           <div className="viz-mode-switch" role="group" aria-label="Trace source type">
+            <button
+              type="button"
+              className={`tab-btn${sourceKind === 'browser' ? ' tab-btn--active' : ''}`}
+              onClick={() => setSourceKind('browser')}
+            >
+              My Code (Live)
+            </button>
             <button
               type="button"
               className={`tab-btn${sourceKind === 'fixture' ? ' tab-btn--active' : ''}`}
@@ -393,7 +509,16 @@ export function CodeStudioPage({
             </button>
           </div>
 
-          {sourceKind === 'fixture' ? (
+          {sourceKind === 'browser' ? (
+            <button
+              type="button"
+              className="btn btn--primary btn--sm"
+              onClick={handleTraceOwnCode}
+            >
+              <IconPlay size={14} />
+              <span>Trace Code ({langConfig.shortLabel})</span>
+            </button>
+          ) : sourceKind === 'fixture' ? (
             <>
               <label htmlFor="trace-fixture-select" className="sr-only">
                 Trusted Python fixture
@@ -419,6 +544,15 @@ export function CodeStudioPage({
                   ))
                 )}
               </select>
+              <button
+                type="button"
+                className="btn btn--primary btn--sm"
+                onClick={() => void handleLoadTrace()}
+                disabled={traceLoading || catalogLoading || !selectedFixtureId}
+              >
+                <IconSpark size={14} />
+                <span>{traceLoading ? 'Loading…' : 'Trace Fixture'}</span>
+              </button>
             </>
           ) : (
             <>
@@ -446,32 +580,21 @@ export function CodeStudioPage({
                   ))
                 )}
               </select>
+              <button
+                type="button"
+                className="btn btn--primary btn--sm"
+                onClick={() => void handleLoadTrace()}
+                disabled={
+                  traceLoading || catalogLoading || !selectedMockScenario
+                }
+              >
+                <IconSpark size={14} />
+                <span>{traceLoading ? 'Loading…' : 'Load Simulated'}</span>
+              </button>
             </>
           )}
 
-          <button
-            type="button"
-            className="btn btn--primary btn--sm"
-            onClick={() => void handleLoadTrace()}
-            disabled={
-              traceLoading ||
-              catalogLoading ||
-              (sourceKind === 'fixture'
-                ? !selectedFixtureId
-                : !selectedMockScenario)
-            }
-          >
-            <IconSpark size={14} />
-            <span>
-              {traceLoading
-                ? 'Loading…'
-                : sourceKind === 'fixture'
-                  ? 'Trace Fixture'
-                  : 'Load Simulated Trace'}
-            </span>
-          </button>
-
-          {catalogError ? (
+          {catalogError && sourceKind !== 'browser' ? (
             <button
               type="button"
               className="btn btn--sm"
@@ -484,8 +607,16 @@ export function CodeStudioPage({
         </div>
 
         <div className="toolbar-group">
-          {traceSession ? (
-            traceSession.is_simulated ? (
+          {previewProposal ? (
+            <span className="pill pill--warn" role="status">
+              PREVIEWING AI EDIT · {totalSteps} steps
+            </span>
+          ) : activeSession ? (
+            activeSession.execution_mode === 'browser_local' ? (
+              <span className="pill pill--cyan" role="status">
+                BROWSER TRACER · {totalSteps} steps
+              </span>
+            ) : activeSession.is_simulated ? (
               <span className="pill pill--warn" role="status">
                 SIMULATED TRACE · Code not executed
               </span>
@@ -495,17 +626,45 @@ export function CodeStudioPage({
               </span>
             )
           ) : (
-            <span className="subtle-text">No trace loaded yet</span>
+            <span className="subtle-text">Click Trace Code to visualize</span>
           )}
         </div>
       </section>
 
-      {catalogError ? (
+      {previewProposal ? (
+        <div className="viz-preview-banner" role="region" aria-label="AI change preview">
+          <div className="toolbar-group">
+            <span className="pill pill--warn">Visualization Preview First</span>
+            <span style={{ fontSize: '0.84rem' }}>
+              Previewing <strong>{previewProposal.summary}</strong> (Steps:{' '}
+              {previewProposal.originalSteps} → {previewProposal.proposedSteps}
+              ). Your editor code is unchanged until you approve.
+            </span>
+          </div>
+          <div className="toolbar-group">
+            <button
+              type="button"
+              className="btn btn--primary btn--sm"
+              onClick={() => handleApplyProposal(previewProposal)}
+            >
+              <IconCheck size={13} />
+              <span>Apply to Program</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={handleRejectProposal}
+            >
+              <IconClose size={13} />
+              <span>Reject</span>
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {catalogError && sourceKind !== 'browser' ? (
         <div className="notice notice--error" role="alert">
-          <span>
-            Could not load fixture catalog: {catalogError}. Make sure FastAPI is
-            running on port 8000.
-          </span>
+          <span>Could not load fixture catalog: {catalogError}.</span>
         </div>
       ) : null}
 
@@ -524,14 +683,21 @@ export function CodeStudioPage({
           <select
             id="studio-language"
             className="select-control"
-            value="python"
-            onChange={() => {
-              // Additional languages are prepared in src/editor/languages.ts
+            value={language}
+            onChange={(event) => {
+              const nextLang = event.target.value as EditorLanguageId;
+              onChangeLanguage(nextLang);
+              const firstForLang = SAMPLE_PROGRAMS.find(
+                (s) => (s.language ?? 'python') === nextLang,
+              );
+              if (firstForLang && !dirty) {
+                onSelectSample(firstForLang);
+              }
             }}
-            title="Python 3 is active; C, Java, and JavaScript are planned later"
+            title="Switch active programming language (highlighting + browser tracer)"
           >
             {EDITOR_LANGUAGES.map((lang) => (
-              <option key={lang.id} value={lang.id} disabled={!lang.enabled}>
+              <option key={lang.id} value={lang.id}>
                 {lang.label}
               </option>
             ))}
@@ -550,13 +716,14 @@ export function CodeStudioPage({
               );
               if (found) {
                 onSelectSample(found);
+                setPreviewProposal(null);
                 setViewMode('draft');
               }
             }}
           >
             {SAMPLE_PROGRAMS.map((sample) => (
               <option key={sample.id} value={sample.id}>
-                Draft: {sample.title}
+                [{(sample.language ?? 'python').toUpperCase()}] {sample.title}
               </option>
             ))}
           </select>
@@ -587,19 +754,20 @@ export function CodeStudioPage({
             className="btn btn--sm"
             onClick={handleLoadNextExample}
           >
-            Load example
+            Next example
           </button>
           <button
             type="button"
             className="btn btn--sm"
             onClick={() => {
               onResetCode();
+              setPreviewProposal(null);
               setViewMode('draft');
             }}
             title="Restore the selected sample's original code"
           >
             <IconRefresh size={14} />
-            <span>Reset draft</span>
+            <span>Reset</span>
           </button>
         </div>
 
@@ -619,27 +787,18 @@ export function CodeStudioPage({
           </button>
           <button
             type="button"
-            className="btn btn--sm"
-            disabled
-            title="Arbitrary user code execution requires Fly.io Sprites 2 (Phase 7)"
+            className="btn btn--primary btn--sm"
+            onClick={handleTraceOwnCode}
+            title="Trace your current editor code locally inside the browser"
           >
             <IconPlay size={14} />
-            <span>Run custom</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn--sm"
-            disabled
-            title="Remote debugger arrives in a future phase"
-          >
-            <IconBug size={14} />
-            <span>Debug</span>
+            <span>Trace &amp; Visualize</span>
           </button>
         </div>
       </div>
 
       {/* Draft vs Trace Source switcher */}
-      {traceSession ? (
+      {activeSession && activeSession.execution_mode !== 'browser_local' ? (
         <div className="viz-source-banner" role="region" aria-label="Editor source mode">
           <div className="toolbar-group">
             <div className="viz-mode-switch" role="group" aria-label="Displayed source">
@@ -658,20 +817,18 @@ export function CodeStudioPage({
                 Editable Draft{dirty ? ' •' : ''}
               </button>
             </div>
-
             {draftDiffersFromTrace ? (
               <span className="pill pill--warn">
                 Differs from editable draft
               </span>
             ) : null}
           </div>
-
           <span className="subtle-text mono">
             {showingTraceSource
-              ? traceSession.is_simulated
+              ? activeSession.is_simulated
                 ? 'Showing predefined simulated trace source'
-                : `Showing traced fixture: ${traceSession.source_id}`
-              : 'Editing your local browser draft (not executed)'}
+                : `Showing traced fixture: ${activeSession.source_id}`
+              : 'Editing your local browser draft'}
           </span>
         </div>
       ) : null}
@@ -680,26 +837,34 @@ export function CodeStudioPage({
         <EditorPanel
           code={showingTraceSource ? (traceSourceCode ?? '') : code}
           onChange={onChangeCode}
-          filename={showingTraceSource ? traceFilename : selectedSample.filename}
-          languageId="python"
+          filename={
+            showingTraceSource
+              ? traceFilename
+              : `${selectedSample.filename.replace(/\.[^.]+$/, '')}${langConfig.extension}`
+          }
+          languageId={language}
           theme={editorTheme}
           fontSize={editorFontSize}
           dirty={showingTraceSource ? false : dirty}
           onSaveDraft={onSaveDraft}
           readOnly={showingTraceSource}
           activeLine={
-            showingTraceSource ? (currentSnapshot?.activeLine ?? null) : null
+            activeSession &&
+            (showingTraceSource ||
+              (activeSession.execution_mode === 'browser_local' && !previewProposal))
+              ? (currentSnapshot?.activeLine ?? null)
+              : null
           }
           statusBadgeLabel={
             showingTraceSource
-              ? traceSession.is_simulated
+              ? activeSession.is_simulated
                 ? 'SIMULATED · READ-ONLY'
                 : 'TRACE SOURCE · READ-ONLY'
-              : 'EDITABLE DRAFT'
+              : `LIVE ${langConfig.shortLabel} DRAFT`
           }
           statusBadgeTone={
             showingTraceSource
-              ? traceSession.is_simulated
+              ? activeSession.is_simulated
                 ? 'warn'
                 : 'ok'
               : 'cyan'
@@ -748,7 +913,10 @@ export function CodeStudioPage({
 
           <div className="viz-inspector-body">
             {activeTab === 'variables' ? (
-              <VariableInspector snapshot={currentSnapshot} />
+              <VariableInspector
+                snapshot={currentSnapshot}
+                highlightedVariable={highlightedVar}
+              />
             ) : null}
 
             {activeTab === 'stack' ? (
@@ -760,25 +928,27 @@ export function CodeStudioPage({
             ) : null}
 
             {activeTab === 'console' ? (
-              <ConsolePanel session={traceSession} snapshot={currentSnapshot} />
+              <ConsolePanel session={activeSession} snapshot={currentSnapshot} />
             ) : null}
           </div>
 
           {currentSnapshot && topFrame ? (
             <div className="viz-inspector-footer mono">
               Active: {topFrame.functionName}() · depth {topFrame.depth}
+              {highlightedVar ? ` · watching ${highlightedVar}` : ''}
             </div>
           ) : null}
         </aside>
       </div>
 
       <ExecutionTimeline
-        session={traceSession}
+        session={activeSession}
         snapshot={currentSnapshot}
         stepIndex={clampedStepIndex}
         totalSteps={totalSteps}
         isPlaying={isPlaying}
         speed={speed}
+        isPreview={Boolean(previewProposal)}
         onPrev={handlePrev}
         onNext={handleNext}
         onTogglePlay={handleTogglePlay}
@@ -786,6 +956,19 @@ export function CodeStudioPage({
         onSeek={handleSeek}
         onChangeSpeed={setSpeed}
       />
+
+      {chatOpen ? (
+        <AiChatPanel
+          compact
+          currentCode={code}
+          language={language}
+          currentSession={activeSession}
+          onVisualActions={handleVisualActions}
+          onPreviewProposal={handlePreviewProposal}
+          onApplyProposal={handleApplyProposal}
+          onRejectProposal={handleRejectProposal}
+        />
+      ) : null}
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import type { EditorLanguageId } from '../editor/languages';
 import type { RouteId } from '../types/navigation';
 
 export interface SampleProgram {
@@ -5,6 +6,7 @@ export interface SampleProgram {
   title: string;
   category: string;
   filename: string;
+  language?: EditorLanguageId;
   description: string;
   code: string;
 }
@@ -205,6 +207,129 @@ for key in [8, 3, 10, 1, 6, 14]:
 
 print("In-order:", inorder(tree, []))`,
   },
+  {
+    id: 'js-bubble-sort',
+    title: 'Bubble Sort (JS)',
+    category: 'Sorting',
+    filename: 'bubble_sort.js',
+    language: 'javascript',
+    description: 'Adjacent swaps in JavaScript traced locally in your browser.',
+    code: `function bubbleSort(arr) {
+  let n = arr.length;
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n - i - 1; j++) {
+      if (arr[j] > arr[j + 1]) {
+        let tmp = arr[j];
+        arr[j] = arr[j + 1];
+        arr[j + 1] = tmp;
+      }
+    }
+  }
+  return arr;
+}
+
+let nums = [5, 2, 9, 1, 4];
+let sorted = bubbleSort(nums);
+console.log("Sorted:", sorted);`,
+  },
+  {
+    id: 'ts-fibonacci',
+    title: 'Fibonacci (TS)',
+    category: 'Recursion',
+    filename: 'fibonacci.ts',
+    language: 'typescript',
+    description: 'Recursive TypeScript function with call-stack depth tracking.',
+    code: `function fib(n: number): number {
+  if (n <= 1) {
+    return n;
+  }
+  return fib(n - 1) + fib(n - 2);
+}
+
+const n: number = 5;
+const answer: number = fib(n);
+console.log("fib(" + n + ") =", answer);`,
+  },
+  {
+    id: 'java-sum',
+    title: 'Array Sum (Java)',
+    category: 'Loops',
+    filename: 'SumDemo.java',
+    language: 'java',
+    description: 'Classic Java loop accumulation traced line by line.',
+    code: `public class SumDemo {
+  public static int sumArray(int[] nums) {
+    int total = 0;
+    for (int i = 0; i < nums.length; i++) {
+      total += nums[i];
+    }
+    return total;
+  }
+
+  public static void main(String[] args) {
+    int[] values = {3, 7, 2, 9, 4};
+    int result = sumArray(values);
+    System.out.println("Total = " + result);
+  }
+}`,
+  },
+  {
+    id: 'c-factorial',
+    title: 'Factorial (C)',
+    category: 'Recursion',
+    filename: 'factorial.c',
+    language: 'c',
+    description: 'Recursive C factorial traced with frame locals and printf output.',
+    code: `#include <stdio.h>
+
+int factorial(int n) {
+  if (n <= 1) {
+    return 1;
+  }
+  return n * factorial(n - 1);
+}
+
+int main() {
+  int n = 4;
+  int ans = factorial(n);
+  printf("%d! = %d\\n", n, ans);
+  return 0;
+}`,
+  },
+  {
+    id: 'cpp-binary-search',
+    title: 'Binary Search (C++)',
+    category: 'Searching',
+    filename: 'binary_search.cpp',
+    language: 'cpp',
+    description: 'Iterative C++ binary search with low/mid/high tracking.',
+    code: `#include <iostream>
+
+int binarySearch(int nums[], int n, int target) {
+  int low = 0;
+  int high = n - 1;
+  while (low <= high) {
+    int mid = (low + high) / 2;
+    if (nums[mid] == target) {
+      return mid;
+    }
+    if (nums[mid] < target) {
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return -1;
+}
+
+int main() {
+  int arr[] = {2, 5, 8, 12, 16, 23, 38};
+  int target = 16;
+  int idx = binarySearch(arr, 7, target);
+  std::cout << "Index = " << idx << std::endl;
+  return 0;
+}`,
+  },
 ];
 
 export interface PlatformToolSummary {
@@ -220,8 +345,8 @@ export const PLATFORM_TOOLS: PlatformToolSummary[] = [
   {
     id: 'studio',
     title: 'Code Studio',
-    description: 'Monaco editor workspace ready for trace timeline and console.',
-    phase: 'Phase 2 Ready',
+    description: 'Multi-language Monaco editor with live browser tracer & voice AI.',
+    phase: 'Live',
     route: 'studio',
     availableNow: true,
   },
@@ -229,41 +354,41 @@ export const PLATFORM_TOOLS: PlatformToolSummary[] = [
     id: 'dsa',
     title: 'DSA Laboratory',
     description: 'Interactive SVG trees, heaps, graphs, sorting, and search.',
-    phase: 'Phase 5',
+    phase: 'Live',
     route: 'dsa',
-    availableNow: false,
+    availableNow: true,
   },
   {
     id: 'ai',
     title: 'AI Assistant',
-    description: 'Trace-grounded explanations with Gemini primary backend.',
-    phase: 'Phase 6',
+    description: 'Voice-ready AI chat grounded in real execution & static traces.',
+    phase: 'Live',
     route: 'ai',
-    availableNow: false,
+    availableNow: true,
   },
   {
     id: 'explorer',
     title: 'Project Explorer',
-    description: 'Repository investigation via Fly.io Sprites Connector.',
-    phase: 'Phase 7–8',
+    description: 'Static analysis for any public GitHub repo or approved connector.',
+    phase: 'Live',
     route: 'explorer',
-    availableNow: false,
+    availableNow: true,
   },
   {
     id: 'flowchart',
     title: 'Flowchart Studio',
-    description: 'Control-flow SVG diagrams linked to source code lines.',
-    phase: 'Phase 8',
+    description: 'Interactive control-flow SVG diagrams with export.',
+    phase: 'Live',
     route: 'flowchart',
-    availableNow: false,
+    availableNow: true,
   },
   {
     id: 'history',
     title: 'Execution History',
-    description: 'Browse, reopen, and compare recorded execution traces.',
-    phase: 'Phase 8',
+    description: 'Browse, filter, reopen, and export SQLite investigations.',
+    phase: 'Live',
     route: 'history',
-    availableNow: false,
+    availableNow: true,
   },
 ];
 

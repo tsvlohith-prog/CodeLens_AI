@@ -230,6 +230,34 @@ export function IconInfo(props: IconProps) {
   );
 }
 
+export function IconMic(props: IconProps) {
+  return (
+    <SvgBase {...props}>
+      <rect x="9" y="2" width="6" height="12" rx="3" />
+      <path d="M5 10a7 7 0 0 0 14 0" />
+      <line x1="12" y1="17" x2="12" y2="22" />
+      <line x1="8" y1="22" x2="16" y2="22" />
+    </SvgBase>
+  );
+}
+
+export function IconSend(props: IconProps) {
+  return (
+    <SvgBase {...props}>
+      <line x1="22" y1="2" x2="11" y2="13" />
+      <polygon points="22 2 15 22 11 13 2 9 22 2" />
+    </SvgBase>
+  );
+}
+
+export function IconCheck(props: IconProps) {
+  return (
+    <SvgBase {...props}>
+      <polyline points="20 6 9 17 4 12" />
+    </SvgBase>
+  );
+}
+
 export function RouteIcon({
   route,
   size = 18,

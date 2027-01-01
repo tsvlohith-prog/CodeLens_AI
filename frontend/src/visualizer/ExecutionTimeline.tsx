@@ -12,6 +12,7 @@ interface ExecutionTimelineProps {
   totalSteps: number;
   isPlaying: boolean;
   speed: PlaybackSpeed;
+  isPreview?: boolean;
   onPrev: () => void;
   onNext: () => void;
   onTogglePlay: () => void;
@@ -45,6 +46,7 @@ export function ExecutionTimeline({
   totalSteps,
   isPlaying,
   speed,
+  isPreview = false,
   onPrev,
   onNext,
   onTogglePlay,
@@ -68,8 +70,15 @@ export function ExecutionTimeline({
         </div>
 
         <div className="toolbar-group">
+          {isPreview ? (
+            <span className="pill pill--warn">PREVIEWING AI CHANGE</span>
+          ) : null}
           {session ? (
-            session.is_simulated ? (
+            session.execution_mode === 'browser_local' ? (
+              <span className="pill pill--cyan">
+                BROWSER TRACER · {session.language.toUpperCase()}
+              </span>
+            ) : session.is_simulated ? (
               <span className="pill pill--warn">SIMULATED · MOCK</span>
             ) : (
               <span className="pill pill--ok">TRUSTED FIXTURE</span>

@@ -5,10 +5,9 @@ let monacoPromise: Promise<typeof Monaco> | null = null;
 let environmentConfigured = false;
 
 /**
- * Lazily loads a minimal Monaco Editor bundle tuned for Python editing:
- * - Only editor.worker (no unused TS/HTML/CSS/JSON workers).
- * - Only the Python grammar contribution (C/Java/JS deferred).
- * - Official monaco-editor 0.58 feature registration entrypoints.
+ * Lazily loads a lightweight Monaco Editor bundle with syntax highlighting for
+ * Python, JavaScript, TypeScript, Java, C, and C++ using only editor.worker
+ * (no heavy TS/HTML/CSS/JSON language workers).
  */
 export function loadMonaco(): Promise<typeof Monaco> {
   if (monacoPromise) {
@@ -36,6 +35,10 @@ export function loadMonaco(): Promise<typeof Monaco> {
       import('monaco-editor/features/wordOperations/register'),
       import('monaco-editor/features/quickCommand/register'),
       import('monaco-editor/languages/definitions/python/register'),
+      import('monaco-editor/languages/definitions/javascript/register'),
+      import('monaco-editor/languages/definitions/typescript/register'),
+      import('monaco-editor/languages/definitions/java/register'),
+      import('monaco-editor/languages/definitions/cpp/register'),
     ]);
 
     if (!environmentConfigured) {

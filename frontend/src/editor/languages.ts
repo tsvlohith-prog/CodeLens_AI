@@ -1,4 +1,10 @@
-export type EditorLanguageId = 'python' | 'c' | 'java' | 'javascript';
+export type EditorLanguageId =
+  | 'python'
+  | 'javascript'
+  | 'typescript'
+  | 'java'
+  | 'c'
+  | 'cpp';
 
 export interface EditorLanguageConfig {
   id: EditorLanguageId;
@@ -11,8 +17,8 @@ export interface EditorLanguageConfig {
 }
 
 /**
- * Language registry prepared for future multi-language expansion.
- * Only Python is bundled in Phase 2 to keep the frontend lightweight.
+ * Multi-language registry for Code Studio (syntax highlighting + browser-local
+ * safe step tracer). C reuses Monaco's C/C++ grammar cleanly.
  */
 export const EDITOR_LANGUAGES: EditorLanguageConfig[] = [
   {
@@ -24,31 +30,44 @@ export const EDITOR_LANGUAGES: EditorLanguageConfig[] = [
     enabled: true,
   },
   {
-    id: 'c',
-    label: 'C (Planned)',
-    shortLabel: 'C',
-    extension: '.c',
-    monacoId: 'c',
-    enabled: false,
-    plannedNote: 'Planned after Python support is complete.',
-  },
-  {
-    id: 'java',
-    label: 'Java (Planned)',
-    shortLabel: 'JV',
-    extension: '.java',
-    monacoId: 'java',
-    enabled: false,
-    plannedNote: 'Planned after Python support is complete.',
-  },
-  {
     id: 'javascript',
-    label: 'JavaScript (Planned)',
+    label: 'JavaScript',
     shortLabel: 'JS',
     extension: '.js',
     monacoId: 'javascript',
-    enabled: false,
-    plannedNote: 'Planned for a future phase.',
+    enabled: true,
+  },
+  {
+    id: 'typescript',
+    label: 'TypeScript',
+    shortLabel: 'TS',
+    extension: '.ts',
+    monacoId: 'typescript',
+    enabled: true,
+  },
+  {
+    id: 'java',
+    label: 'Java',
+    shortLabel: 'JV',
+    extension: '.java',
+    monacoId: 'java',
+    enabled: true,
+  },
+  {
+    id: 'c',
+    label: 'C',
+    shortLabel: 'C',
+    extension: '.c',
+    monacoId: 'cpp',
+    enabled: true,
+  },
+  {
+    id: 'cpp',
+    label: 'C++',
+    shortLabel: 'C++',
+    extension: '.cpp',
+    monacoId: 'cpp',
+    enabled: true,
   },
 ];
 

@@ -7,7 +7,19 @@ export type EventType =
   | 'output'
   | 'complete';
 
-export type ExecutionMode = 'trusted_fixture' | 'mock' | 'remote_sprites';
+export type ExecutionMode =
+  | 'trusted_fixture'
+  | 'mock'
+  | 'remote_sprites'
+  | 'browser_local';
+
+export type TraceLanguage =
+  | 'python'
+  | 'javascript'
+  | 'typescript'
+  | 'java'
+  | 'c'
+  | 'cpp';
 
 export type ExecutionStatus =
   | 'completed'
@@ -101,7 +113,7 @@ export type TraceEvent =
 
 export interface TraceSession {
   session_id: string;
-  language: 'python';
+  language: TraceLanguage;
   execution_mode: ExecutionMode;
   is_simulated: boolean;
   executed_submitted_code: boolean;

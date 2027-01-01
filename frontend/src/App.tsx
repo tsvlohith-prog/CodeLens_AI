@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { SAMPLE_PROGRAMS, type SampleProgram } from './data/samples';
+import type { EditorLanguageId } from './editor/languages';
 import {
   DEFAULT_EDITOR_THEME,
   isEditorThemeId,
@@ -91,6 +92,14 @@ export function App() {
     return draft ? draft.code : SAMPLE_PROGRAMS[0].code;
   });
 
+  const [editorLanguage, setEditorLanguage] = useState<EditorLanguageId>(() => {
+    const draft = readStoredDraft();
+    const matched = draft
+      ? SAMPLE_PROGRAMS.find((s) => s.id === draft.sampleId)
+      : SAMPLE_PROGRAMS[0];
+    return matched?.language ?? 'python';
+  });
+
   const [savedCodeSnapshot, setSavedCodeSnapshot] = useState<string>(() => {
     const draft = readStoredDraft();
     return draft ? draft.code : SAMPLE_PROGRAMS[0].code;
@@ -136,6 +145,7 @@ export function App() {
 
   const handleSelectSample = (sample: SampleProgram) => {
     setSelectedSample(sample);
+    setEditorLanguage(sample.language ?? 'python');
     setEditorCode(sample.code);
     setSavedCodeSnapshot(sample.code);
     setSaveStatus(null);
@@ -185,6 +195,8 @@ export function App() {
       {route === 'studio' ? (
         <CodeStudioPage
           selectedSample={selectedSample}
+          language={editorLanguage}
+          onChangeLanguage={setEditorLanguage}
           code={editorCode}
           dirty={isDirty}
           saveStatus={saveStatus}
@@ -202,7 +214,18 @@ export function App() {
 
       {route === 'flowchart' ? <FlowchartStudioPage activeFile={flowFile} /> : null}
 
-      {route === 'ai' ? <AiAssistantPage /> : null}
+      {route === 'ai' ? (
+        <AiAssistantPage
+          code={editorCode}
+          language={editorLanguage}
+          onApplyCode={(nextCode, nextLang) => {
+            setEditorLanguage(nextLang);
+            setEditorCode(nextCode);
+            setSaveStatus('Applied AI edit');
+            navigate('studio');
+          }}
+        />
+      ) : null}
 
       {route === 'explorer' ? (
         <ProjectExplorerPage

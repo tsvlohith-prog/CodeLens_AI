@@ -147,7 +147,7 @@ export function AppShell({
 
         <div className="sidebar-footer">
           <div className="sidebar-footer-meta">
-            <span>Phase 1 Shell</span>
+            <span>CodeLens AI</span>
             <span className="mono">
               {backend.health ? `v${backend.health.version}` : 'API —'}
             </span>

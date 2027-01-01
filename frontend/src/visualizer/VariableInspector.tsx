@@ -8,14 +8,17 @@ import {
 
 interface VariableInspectorProps {
   snapshot: StepSnapshot | null;
+  highlightedVariable?: string | null;
 }
 
 function VariableRow({
   variable,
   isJustChanged,
+  isFocused,
 }: {
   variable: VariableSnapshot;
   isJustChanged: boolean;
+  isFocused: boolean;
 }) {
   const parsed = parseCollectionPreview(variable.value);
   const badgeClass =
@@ -34,7 +37,7 @@ function VariableRow({
 
   return (
     <div
-      className={`viz-var-row${isJustChanged ? ' viz-var-row--changed' : ''}`}
+      className={`viz-var-row${isJustChanged ? ' viz-var-row--changed' : ''}${isFocused ? ' viz-var-row--focused' : ''}`}
     >
       <div className="viz-var-head">
         <div className="viz-var-name-group">
@@ -103,7 +106,10 @@ function VariableRow({
   );
 }
 
-export function VariableInspector({ snapshot }: VariableInspectorProps) {
+export function VariableInspector({
+  snapshot,
+  highlightedVariable = null,
+}: VariableInspectorProps) {
   if (!snapshot) {
     return (
       <EmptyState
@@ -162,11 +168,16 @@ export function VariableInspector({ snapshot }: VariableInspectorProps) {
                 const isJustChanged =
                   snapshot.changedVariable?.frameId === frame.frameId &&
                   snapshot.changedVariable.name === variable.name;
+                const isFocused =
+                  Boolean(highlightedVariable) &&
+                  variable.name.toLowerCase() ===
+                    highlightedVariable!.toLowerCase();
                 return (
                   <VariableRow
                     key={`${frame.frameId}-${variable.name}`}
                     variable={variable}
                     isJustChanged={isJustChanged}
+                    isFocused={isFocused}
                   />
                 );
               })}
