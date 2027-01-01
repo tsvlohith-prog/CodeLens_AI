@@ -692,32 +692,7 @@ export function CodeStudioPage({
             </>
           )}
 
-          {wasmStatus ? (
-        <div className="notice notice--info" role="status">
-          <IconSpark size={16} />
-          <span>{wasmStatus}</span>
-        </div>
-      ) : null}
-
-      {stdinOpen ? (
-        <div className="stdin-drawer" aria-label="Program stdin input">
-          <div className="toolbar-group" style={{ justifyContent: 'space-between' }}>
-            <span className="stat-label">Standard Input (stdin) — one line per input() / scanf / cin / prompt</span>
-            <button type="button" className="btn btn--ghost btn--sm" onClick={() => setStdinOpen(false)}>
-              Hide
-            </button>
-          </div>
-          <textarea
-            className="stdin-textarea"
-            value={stdin}
-            onChange={(e) => onChangeStdin?.(e.target.value)}
-            placeholder="e.g.&#10;5&#10;10 20 30"
-            aria-label="Program stdin lines"
-          />
-        </div>
-      ) : null}
-
-      {catalogError && sourceKind !== 'browser' ? (
+          {catalogError && sourceKind !== 'browser' ? (
             <button
               type="button"
               className="btn btn--sm"

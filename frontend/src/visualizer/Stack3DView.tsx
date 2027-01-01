@@ -102,7 +102,7 @@ export function Stack3DView({ snapshot }: Stack3DViewProps) {
           <div className="stack3d-grid-floor" aria-hidden="true" />
           {frames.map((frame, idx) => {
             const isTop = idx === frames.length - 1;
-            const zOffset = idx * 46;
+            const zOffset = idx * 32;
             const args = Object.entries(frame.args).filter(
               ([k, v]) => !(k === frame.functionName && v.repr === '<function omitted>'),
             );

@@ -262,8 +262,13 @@ export function App() {
             navigate('explorer');
           }}
           onOpenCustomRun={(run) => {
+            const matchedSample = SAMPLE_PROGRAMS.find((s) => s.filename === run.title);
+            if (matchedSample) {
+              setSelectedSample(matchedSample);
+            }
             setEditorLanguage(run.language);
             setEditorCode(run.code);
+            setSavedCodeSnapshot(run.code);
             setStudioStdin(run.stdin);
             setSaveStatus(`Loaded ${run.title}`);
             navigate('studio');

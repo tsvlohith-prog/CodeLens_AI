@@ -1692,11 +1692,12 @@
 
 .stack3d-stage {
   position: relative;
-  height: 290px;
+  height: 310px;
+  padding-top: 74px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background:
-    radial-gradient(circle at 50% 35%, rgba(56, 189, 248, 0.14), transparent 62%),
+    radial-gradient(circle at 50% 42%, rgba(56, 189, 248, 0.14), transparent 62%),
     var(--bg-code);
   perspective: 950px;
   display: flex;
@@ -1714,8 +1715,8 @@
 
 .stack3d-scene {
   position: relative;
-  width: 210px;
-  height: 110px;
+  width: 204px;
+  height: 92px;
   transform-style: preserve-3d;
   transition: transform 90ms ease-out;
 }
