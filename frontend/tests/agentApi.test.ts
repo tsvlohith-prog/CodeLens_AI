@@ -327,3 +327,91 @@ test('frontend agent code never calls GitHub directly, executes remote code, or 
   );
   assert.doesNotMatch(pageContent, /connection_id_hint/);
 });
+
+test('public investigation, multi-language schema, history, and auth status work cleanly', async () => {
+  const pubPayload = makeSampleInvestigatePayload({
+    access_mode: 'public_api',
+    cached: true,
+    files_analyzed: [
+      {
+        path: 'src/app.ts',
+        language: 'typescript',
+        analysis_method: 'structural_heuristic',
+        size_bytes: 120,
+        line_count: 10,
+        parsed_ok: true,
+        syntax_error: null,
+        module_docstring: null,
+        imports: [{ module: 'react', lineno: 1 }],
+        functions: [{ name: 'App', lineno: 3, end_lineno: null, args: [], decorators: [], is_async: false, docstring: null }],
+        classes: [],
+        entry_points: [],
+        risky_patterns: [
+          {
+            kind: 'xss_sink',
+            symbol: 'innerHTML',
+            lineno: 5,
+            severity: 'high',
+            explanation: 'Avoid raw HTML assignment.',
+          },
+        ],
+        injection_flags: [],
+        analysis_truncated: false,
+      },
+    ],
+  });
+
+  const client = createAgentApiClient({
+    baseUrl: 'http://127.0.0.1:8000',
+    fetchImpl: async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/agent/investigate/public')) return jsonResponse(pubPayload);
+      if (url.endsWith('/api/agent/history')) {
+        return jsonResponse({
+          items: [
+            {
+              job_id: 'abc12345',
+              owner: 'octo',
+              repo: 'demo',
+              ref: 'main',
+              access_mode: 'public_api',
+              languages: ['typescript'],
+              file_count: 1,
+              risk_count: 1,
+              high_risk_count: 1,
+              truncated: false,
+              created_at: '2027-01-01T00:00:00Z',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/agent/auth/status')) {
+        return jsonResponse({
+          recommended_model: 'github_app_oauth_pkce',
+          configured: false,
+          live_login_enabled: false,
+          token_storage_policy: 'server_side_encrypted_per_user_session',
+          frontend_token_storage: false,
+          uses_demo_pat: false,
+          required_env_vars: [],
+          message: 'Not configured.',
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  const res = await client.investigatePublicRepository({ owner: 'octo', repo: 'demo' });
+  assert.equal(res.result.access_mode, 'public_api');
+  assert.equal(res.result.cached, true);
+  assert.equal(res.result.files_analyzed[0].language, 'typescript');
+  assert.equal(res.result.files_analyzed[0].analysis_method, 'structural_heuristic');
+  assert.equal(res.result.files_analyzed[0].risky_patterns[0].severity, 'high');
+
+  const hist = await client.fetchInvestigationHistory();
+  assert.equal(hist.items.length, 1);
+
+  const auth = await client.fetchGithubAuthStatus();
+  assert.equal(auth.live_login_enabled, false);
+  assert.equal(auth.uses_demo_pat, false);
+});

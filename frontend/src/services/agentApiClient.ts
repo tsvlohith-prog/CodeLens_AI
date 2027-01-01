@@ -3,9 +3,11 @@ import {
   validateAgentInvestigateResponse,
   validateAgentStatusResponse,
   type AgentConnectorsResponse,
+  type AgentHistoryResponse,
   type AgentInvestigateRequest,
   type AgentInvestigateResponse,
   type AgentStatusResponse,
+  type GitHubAuthStatusResponse,
 } from '../types/agent.ts';
 
 export class AgentApiError extends Error {
@@ -230,6 +232,64 @@ export function createAgentApiClient(options: AgentApiClientOptions) {
           'invalid_response_schema',
         );
       }
+    },
+
+    async investigatePublicRepository(
+      request: AgentInvestigateRequest,
+      signal?: AbortSignal,
+    ): Promise<AgentInvestigateResponse> {
+      const body = JSON.stringify({
+        task: request.task ?? 'investigate_repo',
+        owner: request.owner,
+        repo: request.repo,
+        ref: request.ref ?? null,
+        target_path: request.target_path ?? null,
+        max_files: Math.max(1, Math.min(10, request.max_files ?? 5)),
+        include_ai_explanation: Boolean(request.include_ai_explanation),
+        ai_question: request.ai_question ?? '',
+        ai_mode_override: request.ai_mode_override ?? null,
+      });
+      const payload = await requestJson(
+        '/api/agent/investigate/public',
+        { method: 'POST', body },
+        signal,
+        defaultTimeoutMs,
+      );
+      try {
+        return validateAgentInvestigateResponse(payload);
+      } catch {
+        throw new AgentApiError(
+          'Backend returned a malformed or unsafe public investigation payload.',
+          502,
+          'invalid_response_schema',
+        );
+      }
+    },
+
+    async fetchInvestigationHistory(signal?: AbortSignal): Promise<AgentHistoryResponse> {
+      const payload = await requestJson('/api/agent/history', { method: 'GET' }, signal, 10_000);
+      if (typeof payload !== 'object' || payload === null || !Array.isArray((payload as { items?: unknown }).items)) {
+        throw new AgentApiError('Invalid investigation history response.', 502, 'invalid_response_schema');
+      }
+      return payload as AgentHistoryResponse;
+    },
+
+    async fetchInvestigationDetail(
+      jobId: string,
+      signal?: AbortSignal,
+    ): Promise<AgentInvestigateResponse> {
+      const payload = await requestJson(
+        `/api/agent/history/${encodeURIComponent(jobId)}`,
+        { method: 'GET' },
+        signal,
+        10_000,
+      );
+      return validateAgentInvestigateResponse(payload);
+    },
+
+    async fetchGithubAuthStatus(signal?: AbortSignal): Promise<GitHubAuthStatusResponse> {
+      const payload = await requestJson('/api/agent/auth/status', { method: 'GET' }, signal, 10_000);
+      return payload as GitHubAuthStatusResponse;
     },
   };
 }

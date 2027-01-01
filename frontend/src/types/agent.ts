@@ -68,15 +68,31 @@ export interface AstClassSummary {
   docstring: string | null;
 }
 
+export type SupportedAnalysisLanguage =
+  | 'python'
+  | 'javascript'
+  | 'typescript'
+  | 'java'
+  | 'c'
+  | 'cpp'
+  | 'unsupported';
+
+export type AnalysisMethod = 'python_ast' | 'structural_heuristic' | 'unsupported';
+
+export type RiskSeverity = 'high' | 'medium' | 'low';
+
 export interface RiskyPatternFinding {
   kind: string;
   symbol: string;
   lineno: number;
+  severity: RiskSeverity;
+  explanation: string | null;
 }
 
 export interface StaticFileAnalysis {
   path: string;
-  language: 'python';
+  language: SupportedAnalysisLanguage;
+  analysis_method: AnalysisMethod;
   size_bytes: number;
   line_count: number;
   parsed_ok: boolean;
@@ -103,6 +119,8 @@ export interface RepoInvestigationResult {
   discovery_reason_code: string | null;
   connectors: ConnectorSummary[];
   available_providers: string[];
+  access_mode: 'private_connector' | 'public_api';
+  cached: boolean;
   owner: string | null;
   repo: string | null;
   ref: string | null;
@@ -115,6 +133,35 @@ export interface RepoInvestigationResult {
   truncated: boolean;
   warnings: string[];
   error: string | null;
+}
+
+export interface AgentHistoryItem {
+  job_id: string;
+  owner: string;
+  repo: string;
+  ref: string | null;
+  access_mode: string;
+  languages: string[];
+  file_count: number;
+  risk_count: number;
+  high_risk_count: number;
+  truncated: boolean;
+  created_at: string;
+}
+
+export interface AgentHistoryResponse {
+  items: AgentHistoryItem[];
+}
+
+export interface GitHubAuthStatusResponse {
+  recommended_model: string;
+  configured: boolean;
+  live_login_enabled: boolean;
+  token_storage_policy: string;
+  frontend_token_storage: boolean;
+  uses_demo_pat: boolean;
+  required_env_vars: string[];
+  message: string;
 }
 
 export interface ObservedFactSummary {
@@ -360,13 +407,34 @@ function validateClassSummary(value: unknown): AstClassSummary {
   };
 }
 
+const ALLOWED_LANGUAGES = new Set<string>([
+  'python',
+  'javascript',
+  'typescript',
+  'java',
+  'c',
+  'cpp',
+  'unsupported',
+]);
+
+const ALLOWED_METHODS = new Set<string>([
+  'python_ast',
+  'structural_heuristic',
+  'unsupported',
+]);
+
+const ALLOWED_SEVERITIES = new Set<string>(['high', 'medium', 'low']);
+
 function validateStaticFileAnalysis(value: unknown): StaticFileAnalysis {
   if (!isRecord(value)) {
     throw new Error('Invalid static file analysis entry.');
   }
+  const lang = typeof value.language === 'string' && ALLOWED_LANGUAGES.has(value.language)
+    ? (value.language as SupportedAnalysisLanguage)
+    : null;
   if (
     typeof value.path !== 'string' ||
-    value.language !== 'python' ||
+    lang === null ||
     typeof value.size_bytes !== 'number' ||
     typeof value.line_count !== 'number' ||
     typeof value.parsed_ok !== 'boolean' ||
@@ -380,6 +448,12 @@ function validateStaticFileAnalysis(value: unknown): StaticFileAnalysis {
   ) {
     throw new Error('Static file analysis payload failed validation.');
   }
+  const method: AnalysisMethod =
+    typeof value.analysis_method === 'string' && ALLOWED_METHODS.has(value.analysis_method)
+      ? (value.analysis_method as AnalysisMethod)
+      : lang === 'python'
+        ? 'python_ast'
+        : 'unsupported';
   const imports: AstImportSummary[] = value.imports.map((item) => {
     if (!isRecord(item) || typeof item.module !== 'string' || typeof item.lineno !== 'number') {
       throw new Error('Invalid AST import entry.');
@@ -395,13 +469,24 @@ function validateStaticFileAnalysis(value: unknown): StaticFileAnalysis {
     ) {
       throw new Error('Invalid static risk finding entry.');
     }
-    return { kind: item.kind, symbol: item.symbol, lineno: item.lineno };
+    const sev: RiskSeverity =
+      typeof item.severity === 'string' && ALLOWED_SEVERITIES.has(item.severity)
+        ? (item.severity as RiskSeverity)
+        : 'medium';
+    return {
+      kind: item.kind,
+      symbol: item.symbol,
+      lineno: item.lineno,
+      severity: sev,
+      explanation: typeof item.explanation === 'string' ? item.explanation : null,
+    };
   });
   const entryPoints = value.entry_points.filter((n): n is number => typeof n === 'number');
 
   return {
     path: value.path,
-    language: 'python',
+    language: lang,
+    analysis_method: method,
     size_bytes: value.size_bytes,
     line_count: value.line_count,
     parsed_ok: value.parsed_ok,
@@ -581,6 +666,8 @@ export function validateAgentInvestigateResponse(payload: unknown): AgentInvesti
         typeof r.discovery_reason_code === 'string' ? r.discovery_reason_code : null,
       connectors: r.connectors.map(validateConnectorSummary),
       available_providers: r.available_providers,
+      access_mode: r.access_mode === 'public_api' ? 'public_api' : 'private_connector',
+      cached: Boolean(r.cached),
       owner: typeof r.owner === 'string' ? r.owner : null,
       repo: typeof r.repo === 'string' ? r.repo : null,
       ref: typeof r.ref === 'string' ? r.ref : null,

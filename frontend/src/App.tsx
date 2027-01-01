@@ -16,6 +16,7 @@ import { ExecutionHistoryPage } from './pages/ExecutionHistoryPage';
 import { FlowchartStudioPage } from './pages/FlowchartStudioPage';
 import { ProjectExplorerPage } from './pages/ProjectExplorerPage';
 import { SettingsPage } from './pages/SettingsPage';
+import type { AgentInvestigateResponse, StaticFileAnalysis } from './types/agent';
 import { getNavItem } from './types/navigation';
 
 const STORAGE_KEYS = {
@@ -98,6 +99,9 @@ export function App() {
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
   const [editorFontSize, setEditorFontSize] = useState<number>(readStoredFontSize);
   const [editorTheme, setEditorTheme] = useState<EditorThemeId>(readStoredTheme);
+  const [latestInvestigation, setLatestInvestigation] =
+    useState<AgentInvestigateResponse | null>(null);
+  const [flowFile, setFlowFile] = useState<StaticFileAnalysis | null>(null);
 
   const isDirty = editorCode !== savedCodeSnapshot;
 
@@ -196,13 +200,33 @@ export function App() {
 
       {route === 'dsa' ? <DsaLabPage /> : null}
 
-      {route === 'flowchart' ? <FlowchartStudioPage /> : null}
+      {route === 'flowchart' ? <FlowchartStudioPage activeFile={flowFile} /> : null}
 
       {route === 'ai' ? <AiAssistantPage /> : null}
 
-      {route === 'explorer' ? <ProjectExplorerPage /> : null}
+      {route === 'explorer' ? (
+        <ProjectExplorerPage
+          externalInvestigation={latestInvestigation}
+          onInvestigationChange={(inv) => {
+            setLatestInvestigation(inv);
+            setFlowFile(inv.result.files_analyzed[0] ?? null);
+          }}
+          onOpenFlowchart={(file) => {
+            setFlowFile(file);
+            navigate('flowchart');
+          }}
+        />
+      ) : null}
 
-      {route === 'history' ? <ExecutionHistoryPage /> : null}
+      {route === 'history' ? (
+        <ExecutionHistoryPage
+          onOpenInvestigation={(inv) => {
+            setLatestInvestigation(inv);
+            setFlowFile(inv.result.files_analyzed[0] ?? null);
+            navigate('explorer');
+          }}
+        />
+      ) : null}
 
       {route === 'settings' ? (
         <SettingsPage
