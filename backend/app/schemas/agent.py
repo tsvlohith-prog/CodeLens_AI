@@ -100,13 +100,16 @@ class RiskyPatternFinding(BaseModel):
     kind: str
     symbol: str
     lineno: int = Field(ge=1)
+    severity: Literal["high", "medium", "low"] = "medium"
+    explanation: str | None = None
 
 
 class StaticFileAnalysis(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     path: str
-    language: Literal["python"] = "python"
+    language: Literal["python", "javascript", "typescript", "java", "c", "cpp", "unsupported"] = "python"
+    analysis_method: Literal["python_ast", "structural_heuristic", "unsupported"] = "python_ast"
     size_bytes: int = Field(ge=0)
     line_count: int = Field(ge=0)
     parsed_ok: bool
@@ -122,7 +125,7 @@ class StaticFileAnalysis(BaseModel):
 
 
 class RepoInvestigationResult(BaseModel):
-    """Strict validated schema for stdout JSON returned by `agent.py`."""
+    """Strict validated schema for investigation results (private connector or public API)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -137,6 +140,8 @@ class RepoInvestigationResult(BaseModel):
     discovery_reason_code: str | None = None
     connectors: list[ConnectorSummary] = Field(default_factory=list)
     available_providers: list[str] = Field(default_factory=list)
+    access_mode: Literal["private_connector", "public_api"] = "private_connector"
+    cached: bool = False
     owner: str | None = None
     repo: str | None = None
     ref: str | None = None
@@ -149,6 +154,41 @@ class RepoInvestigationResult(BaseModel):
     truncated: bool = False
     warnings: list[str] = Field(default_factory=list)
     error: str | None = None
+
+
+class AgentHistoryItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+    owner: str
+    repo: str
+    ref: str | None = None
+    access_mode: str
+    languages: list[str] = Field(default_factory=list)
+    file_count: int = Field(ge=0)
+    risk_count: int = Field(ge=0)
+    high_risk_count: int = Field(ge=0)
+    truncated: bool = False
+    created_at: str
+
+
+class AgentHistoryResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[AgentHistoryItem] = Field(default_factory=list)
+
+
+class GitHubAuthStatusResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    recommended_model: str
+    configured: bool
+    live_login_enabled: bool
+    token_storage_policy: str
+    frontend_token_storage: bool
+    uses_demo_pat: bool
+    required_env_vars: list[str] = Field(default_factory=list)
+    message: str
 
 
 class AgentInvestigateRequest(BaseModel):

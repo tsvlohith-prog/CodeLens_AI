@@ -35,6 +35,8 @@ from app.schemas.agent import (
 from app.services.ai.base import AIProviderError, redact_secrets
 from app.services.ai.manager import AIProviderManager
 from app.services.ai.schemas import AIExplainRequest
+from app.services.analysis.history_store import save_investigation
+from app.services.analysis.public_github import PublicGitHubAnalyzer
 from app.services.execution.local_agent_adapter import LocalTrustedAgentAdapter
 from app.services.execution.sprites_adapter import SpritesExecutionAdapter
 from app.services.execution.sprites_errors import (
@@ -186,10 +188,12 @@ class AgentService:
         ai_manager: AIProviderManager | None = None,
         demo_mode_provider: Callable[[], bool] = is_demo_mode,
         clock: Callable[[], float] = time.monotonic,
+        public_analyzer: PublicGitHubAnalyzer | None = None,
     ) -> None:
         self._explicit_adapter = adapter
         self._remote_adapter = adapter or SpritesExecutionAdapter()
         self._local_adapter = LocalTrustedAgentAdapter()
+        self._public_analyzer = public_analyzer or PublicGitHubAnalyzer(clock=clock)
         self._ai_manager = ai_manager
         self._demo_mode_provider = demo_mode_provider
         self._clock = clock
@@ -587,4 +591,87 @@ class AgentService:
         if demo_mode:
             with self._demo_lock:
                 self._demo_cache[cache_key] = (self._clock(), response)
+        save_investigation(job_id=job_id, response_dict=response.model_dump(mode="json"))
+        return response
+
+    def investigate_public(self, request: AgentInvestigateRequest) -> AgentInvestigateResponse:
+        """Analyze any accessible PUBLIC GitHub repo without using any PAT or connector."""
+        _validate_request_paths(request)
+        demo_mode = self._demo_mode_provider()
+        if demo_mode and not self._public_analyzer.is_cached(
+            request.owner,
+            request.repo,
+            ref=request.ref,
+            max_files=request.max_files,
+        ):
+            self._enforce_demo_rate_limit()
+        raw = self._public_analyzer.investigate(
+            request.owner,
+            request.repo,
+            ref=request.ref,
+            max_files=request.max_files,
+        )
+        scrubbed = _scrub_agent_payload(raw, ())
+        try:
+            result = RepoInvestigationResult.model_validate(scrubbed)
+        except PydanticValidationError as exc:
+            raise SpritesInvalidResponseError(
+                "Public repository analysis failed strict schema validation."
+            ) from exc
+
+        ai_explanation = None
+        if request.include_ai_explanation and self._ai_manager is not None:
+            summary_json = json.dumps(
+                {
+                    "untrusted_repository_data": True,
+                    "access_mode": "public_api",
+                    "repo": f"{result.owner}/{result.repo}",
+                    "ref": result.ref,
+                    "tree_count": len(result.tree_preview),
+                    "readme_injection_flags": result.readme_injection_flags,
+                    "files_analyzed": [
+                        {
+                            "path": f.path,
+                            "language": f.language,
+                            "analysis_method": f.analysis_method,
+                            "line_count": f.line_count,
+                            "imports": [i.module for i in f.imports[:20]],
+                            "functions": [fn.name for fn in f.functions[:20]],
+                            "classes": [c.name for c in c_list],
+                            "entry_points": f.entry_points,
+                            "risky_patterns": [
+                                f"{r.severity}:{r.kind}:{r.symbol}@{r.lineno}"
+                                for r in f.risky_patterns[:15]
+                            ],
+                        }
+                        for f in result.files_analyzed[:10]
+                        for c_list in [f.classes[:10]]
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            summary_json = redact_secrets(_GATEWAY_URL_RE.sub("[REDACTED_GATEWAY]", summary_json))
+            question = (
+                request.ai_question.strip()
+                or "Summarize the repository languages, structure, entry points, and static risk findings."
+            )
+            try:
+                ai_explanation = self._ai_manager.explain(
+                    AIExplainRequest(
+                        task="question",
+                        question=question,
+                        source_code=summary_json[:12_000],
+                        mode_override="deterministic" if demo_mode else request.ai_mode_override,
+                    )
+                )
+            except AIProviderError as exc:
+                result.warnings.append(f"AI explanation unavailable: {exc.message}")
+
+        job_id = uuid4().hex
+        response = AgentInvestigateResponse(
+            job_id=job_id,
+            result=result,
+            ai_explanation=ai_explanation,
+        )
+        save_investigation(job_id=job_id, response_dict=response.model_dump(mode="json"))
         return response
