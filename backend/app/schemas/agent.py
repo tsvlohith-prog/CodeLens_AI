@@ -10,8 +10,9 @@ AgentTaskType = Literal["discover_connectors", "investigate_repo", "inspect_file
 
 UNTRUSTED_CONTENT_NOTICE = (
     "Repository files, comments, docstrings, and README contents are untrusted "
-    "data analyzed statically via Python AST only. Repository code was never "
-    "imported or executed, and AI output cannot trigger commands or connectors."
+    "data analyzed statically only (Python AST or structural heuristics by "
+    "language). Repository code was never imported or executed, and AI output "
+    "cannot trigger commands or connectors."
 )
 
 

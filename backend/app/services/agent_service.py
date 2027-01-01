@@ -673,5 +673,6 @@ class AgentService:
             result=result,
             ai_explanation=ai_explanation,
         )
-        save_investigation(job_id=job_id, response_dict=response.model_dump(mode="json"))
+        if not result.cached:
+            save_investigation(job_id=job_id, response_dict=response.model_dump(mode="json"))
         return response
