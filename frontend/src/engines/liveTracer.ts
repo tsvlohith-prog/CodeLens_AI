@@ -28,8 +28,45 @@ export interface LiveTraceResult {
   warnings: string[];
 }
 
+export interface VariableOverride {
+  atSeq: number;
+  name: string;
+  valueExpr: string;
+}
+
 export interface LiveTraceOptions {
   stdin?: string;
+  variableOverrides?: VariableOverride[];
+}
+
+/**
+ * Safely parses a user-entered override literal without dynamic code execution.
+ * Supports int/float, bool (true/True/false/False), null/None, quoted strings,
+ * JSON-style arrays `[1, 2, 3]` and objects `{"a": 1}`.
+ */
+export function parseSafeOverrideValue(raw: string): unknown {
+  const s = raw.trim();
+  if (s === '' || s === 'null' || s === 'None' || s === 'undefined') return null;
+  if (s === 'true' || s === 'True') return true;
+  if (s === 'false' || s === 'False') return false;
+  if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s);
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return unescapeString(s.slice(1, -1));
+  }
+  if (s.startsWith('[') || s.startsWith('{')) {
+    try {
+      // Normalize single-quoted Python list/dict literals & booleans safely for JSON.parse
+      const normalized = s
+        .replace(/'/g, '"')
+        .replace(/\bTrue\b/g, 'true')
+        .replace(/\bFalse\b/g, 'false')
+        .replace(/\bNone\b/g, 'null');
+      return JSON.parse(normalized);
+    } catch {
+      return s;
+    }
+  }
+  return s;
 }
 
 class TraceLimitError extends Error {
@@ -106,9 +143,14 @@ class TraceRecorder {
   private stdinPos = 0;
   private objectIds = new WeakMap<object, string>();
   private nextObjId = 1;
+  private overrides: Array<VariableOverride & { applied: boolean }>;
+  private applyingOverride = false;
 
-  constructor(stdinText = '') {
+  constructor(stdinText = '', variableOverrides: VariableOverride[] = []) {
     this.stdinLines = stdinText ? stdinText.replace(/\r\n/g, '\n').split('\n') : [];
+    this.overrides = [...variableOverrides]
+      .sort((a, b) => a.atSeq - b.atSeq)
+      .map((o) => ({ ...o, applied: false }));
   }
 
   getObjectId(obj: object): string {
@@ -152,6 +194,55 @@ class TraceRecorder {
       throw new TraceLimitError(`Step limit reached (${MAX_STEPS} events).`);
     }
     this.events.push(ev);
+    if (!this.applyingOverride && this.overrides.length > 0 && ev.type !== 'complete') {
+      this.applyDueOverrides(ev.line);
+    }
+  }
+
+  private applyDueOverrides(lineNo: number | null): void {
+    this.applyingOverride = true;
+    try {
+      for (const ov of this.overrides) {
+        if (ov.applied || this.seq < ov.atSeq) continue;
+        // Find target variable in innermost active frame first
+        let target: { id: number; name: string; locals: Map<string, unknown> } | null = null;
+        for (let i = this.frames.length - 1; i >= 0; i -= 1) {
+          if (this.frames[i].locals.has(ov.name)) {
+            target = this.frames[i];
+            break;
+          }
+        }
+        if (!target && this.frames.length > 0) {
+          target = this.frames[this.frames.length - 1];
+        }
+        if (!target) continue;
+        ov.applied = true;
+        const nextVal = parseSafeOverrideValue(ov.valueExpr);
+        const existed = target.locals.has(ov.name);
+        const prev = existed ? this.fmt(target.locals.get(ov.name)) : null;
+        target.locals.set(ov.name, nextVal);
+        const nextFormatted = this.fmt(nextVal);
+        this.seq += 1;
+        this.events.push({
+          seq: this.seq,
+          timestamp_ms: this.ts(),
+          type: 'variable_change',
+          line: lineNo,
+          function: target.name,
+          frame_id: target.id,
+          depth: this.frames.indexOf(target) + 1,
+          name: ov.name,
+          change_kind: existed ? 'updated' : 'created',
+          value: nextFormatted,
+          previous_value: prev,
+        });
+        this.warnings.push(
+          `Variable override applied at step ${this.seq}: ${ov.name} = ${nextFormatted.repr} (following lines recomputed).`,
+        );
+      }
+    } finally {
+      this.applyingOverride = false;
+    }
   }
 
   enterFrame(name: string, line: number, args: Record<string, unknown>): { id: number; name: string; locals: Map<string, unknown> } {
@@ -699,8 +790,12 @@ function stripPyTypeHint(param: string): { name: string; defaultExpr?: string } 
   };
 }
 
-function tracePython(sourceCode: string, stdinText = ''): LiveTraceResult {
-  const rec = new TraceRecorder(stdinText);
+function tracePython(
+  sourceCode: string,
+  stdinText = '',
+  variableOverrides: VariableOverride[] = [],
+): LiveTraceResult {
+  const rec = new TraceRecorder(stdinText, variableOverrides);
   const funcs = new Map<string, UserFunction>();
 
   // Prepare logical lines (skip blanks/comments; join simple multi-line brackets not needed for starter scripts)
@@ -1486,8 +1581,13 @@ function parseCParamName(raw: string): string {
   return toks[toks.length - 1] || '';
 }
 
-function traceCFamily(sourceCode: string, language: TraceLanguage, stdinText = ''): LiveTraceResult {
-  const rec = new TraceRecorder(stdinText);
+function traceCFamily(
+  sourceCode: string,
+  language: TraceLanguage,
+  stdinText = '',
+  variableOverrides: VariableOverride[] = [],
+): LiveTraceResult {
+  const rec = new TraceRecorder(stdinText, variableOverrides);
   const funcs = new Map<string, UserFunction>();
   const stmts = parseCStatements(sourceCode);
 
@@ -1989,15 +2089,16 @@ export function runBrowserLocalTrace(
   options: LiveTraceOptions = {},
 ): LiveTraceResult {
   const stdin = options.stdin ?? '';
+  const overrides = options.variableOverrides ?? [];
   if (!sourceCode.trim()) {
-    const rec = new TraceRecorder(stdin);
+    const rec = new TraceRecorder(stdin, overrides);
     return {
       session: rec.finalize(language, sourceCode, 'completed', 'empty_program'),
       warnings: ['Program is empty. Write code or load a starter sample first.'],
     };
   }
   if (language === 'python') {
-    return tracePython(sourceCode, stdin);
+    return tracePython(sourceCode, stdin, overrides);
   }
-  return traceCFamily(sourceCode, language, stdin);
+  return traceCFamily(sourceCode, language, stdin, overrides);
 }

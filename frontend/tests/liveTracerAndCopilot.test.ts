@@ -4,7 +4,10 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { planCopilotResponse } from '../src/engines/aiChatCopilot.ts';
 import { buildCodeFlowchart } from '../src/engines/flowchartBuilder.ts';
-import { runBrowserLocalTrace } from '../src/engines/liveTracer.ts';
+import {
+  parseSafeOverrideValue,
+  runBrowserLocalTrace,
+} from '../src/engines/liveTracer.ts';
 import { buildStepSnapshots } from '../src/visualizer/traceState.ts';
 
 test('Python live tracer executes recursion, lists, loops, and f-strings without eval', () => {
@@ -234,4 +237,70 @@ test('U2/U3: CFG flowchart builder and AI f-string label sync', () => {
   const prop = planCopilotResponse('Set n to 6', fact, 'python', null);
   assert.ok(prop.proposal !== null);
   assert.equal(prop.proposal!.proposedStdout, '6! = 720');
+});
+
+test('time-travel variable override recomputes downstream lines in ALL 6 languages', () => {
+  // Literal parser checks (zero eval)
+  assert.equal(parseSafeOverrideValue('42'), 42);
+  assert.equal(parseSafeOverrideValue('3.5'), 3.5);
+  assert.equal(parseSafeOverrideValue('True'), true);
+  assert.equal(parseSafeOverrideValue('false'), false);
+  assert.equal(parseSafeOverrideValue('None'), null);
+  assert.equal(parseSafeOverrideValue("'Ada'"), 'Ada');
+  assert.deepEqual(parseSafeOverrideValue('[10, 20, 30]'), [10, 20, 30]);
+
+  // 1. Python: override n=4 -> 6 inside factorial(n) call and verify output becomes 720!
+  const pyCode = `def factorial(n):\n    if n <= 1:\n        return 1\n    return n * factorial(n - 1)\nprint(factorial(4))`;
+  const pyBase = runBrowserLocalTrace(pyCode, 'python').session;
+  assert.equal(pyBase.stdout.trim(), '24');
+  const pyCallEv = pyBase.events.find((e) => e.type === 'call' && e.function === 'factorial')!;
+  const pyOver = runBrowserLocalTrace(pyCode, 'python', {
+    variableOverrides: [{ atSeq: pyCallEv.seq, name: 'n', valueExpr: '6' }],
+  }).session;
+  assert.equal(pyOver.stdout.trim(), '720');
+
+  // 2. JavaScript: override x=2 -> 10 before y = x * 5
+  const jsCode = 'let x = 2;\nlet y = x * 5;\nconsole.log(y);';
+  const jsBase = runBrowserLocalTrace(jsCode, 'javascript').session;
+  const jsXEv = jsBase.events.find((e) => e.type === 'variable_change' && e.name === 'x')!;
+  const jsOver = runBrowserLocalTrace(jsCode, 'javascript', {
+    variableOverrides: [{ atSeq: jsXEv.seq, name: 'x', valueExpr: '10' }],
+  }).session;
+  assert.equal(jsOver.stdout.trim(), '50');
+
+  // 3. TypeScript: override n=3 -> 6
+  const tsCode = 'const n: number = 3;\nconsole.log(n * n);';
+  const tsBase = runBrowserLocalTrace(tsCode, 'typescript').session;
+  const tsNEv = tsBase.events.find((e) => e.type === 'variable_change' && e.name === 'n')!;
+  const tsOver = runBrowserLocalTrace(tsCode, 'typescript', {
+    variableOverrides: [{ atSeq: tsNEv.seq, name: 'n', valueExpr: '6' }],
+  }).session;
+  assert.equal(tsOver.stdout.trim(), '36');
+
+  // 4. Java: override x=4 -> 9
+  const javaCode = 'public class M { public static void main(String[] args) { int x = 4; System.out.println(x + 1); } }';
+  const javaBase = runBrowserLocalTrace(javaCode, 'java').session;
+  const javaXEv = javaBase.events.find((e) => e.type === 'variable_change' && e.name === 'x')!;
+  const javaOver = runBrowserLocalTrace(javaCode, 'java', {
+    variableOverrides: [{ atSeq: javaXEv.seq, name: 'x', valueExpr: '9' }],
+  }).session;
+  assert.equal(javaOver.stdout.trim(), '10');
+
+  // 5. C: override a=5 -> 12
+  const cCode = 'int main() { int a = 5; printf("%d\\n", a * 2); return 0; }';
+  const cBase = runBrowserLocalTrace(cCode, 'c').session;
+  const cAEv = cBase.events.find((e) => e.type === 'variable_change' && e.name === 'a')!;
+  const cOver = runBrowserLocalTrace(cCode, 'c', {
+    variableOverrides: [{ atSeq: cAEv.seq, name: 'a', valueExpr: '12' }],
+  }).session;
+  assert.equal(cOver.stdout.trim(), '24');
+
+  // 6. C++: override v=2 -> 7
+  const cppCode = 'int main() { int v = 2; std::cout << v + 3 << std::endl; return 0; }';
+  const cppBase = runBrowserLocalTrace(cppCode, 'cpp').session;
+  const cppVEv = cppBase.events.find((e) => e.type === 'variable_change' && e.name === 'v')!;
+  const cppOver = runBrowserLocalTrace(cppCode, 'cpp', {
+    variableOverrides: [{ atSeq: cppVEv.seq, name: 'v', valueExpr: '7' }],
+  }).session;
+  assert.equal(cppOver.stdout.trim(), '10');
 });

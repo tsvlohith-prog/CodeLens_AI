@@ -11,6 +11,7 @@ import {
   IconSpark,
 } from '../components/Icons';
 import { PageHeader } from '../components/PageHeader';
+import { Timelapse3DView } from '../components/Timelapse3DView';
 import { SAMPLE_PROGRAMS, type SampleProgram } from '../data/samples';
 import {
   EDITOR_LANGUAGES,
@@ -27,8 +28,17 @@ import type {
   VisualizationAction,
 } from '../engines/aiChatCopilot';
 import { saveCustomRun } from '../engines/customHistoryStore';
-import { runBrowserLocalTrace } from '../engines/liveTracer';
+import {
+  runBrowserLocalTrace,
+  type VariableOverride,
+} from '../engines/liveTracer';
 import { runPyodideTrace } from '../engines/pyodideWorkerClient';
+import {
+  deleteSavedProgram,
+  loadSavedPrograms,
+  upsertSavedProgram,
+  type SavedCustomProgram,
+} from '../engines/savedProgramsStore';
 import {
   fetchMockScenarios,
   fetchTrustedFixtures,
@@ -78,6 +88,23 @@ const SPEED_INTERVAL_MS: Record<PlaybackSpeed, number> = {
   4: 120,
 };
 
+const BLANK_TEMPLATES: Record<EditorLanguageId, string> = {
+  python: 'x = 5\ny = x * 2\nprint("Result:", y)\n',
+  javascript: 'let x = 5;\nlet y = x * 2;\nconsole.log("Result:", y);\n',
+  typescript: 'const x: number = 5;\nconst y: number = x * 2;\nconsole.log("Result:", y);\n',
+  java: 'public class Main {\n  public static void main(String[] args) {\n    int x = 5;\n    int y = x * 2;\n    System.out.println("Result: " + y);\n  }\n}\n',
+  c: '#include <stdio.h>\nint main() {\n  int x = 5;\n  int y = x * 2;\n  printf("Result: %d\\n", y);\n  return 0;\n}\n',
+  cpp: '#include <iostream>\nint main() {\n  int x = 5;\n  int y = x * 2;\n  std::cout << "Result: " << y << std::endl;\n  return 0;\n}\n',
+};
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
 function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
     return false;
@@ -117,6 +144,14 @@ export function CodeStudioPage({
   const [stdinOpen, setStdinOpen] = useState(false);
   const [wasmStatus, setWasmStatus] = useState<string | null>(null);
   const [highlightedVar, setHighlightedVar] = useState<string | null>(null);
+  const [looping, setLooping] = useState(false);
+  const [variableOverrides, setVariableOverrides] = useState<VariableOverride[]>([]);
+  const [savedPrograms, setSavedPrograms] = useState<SavedCustomProgram[]>(() =>
+    loadSavedPrograms(),
+  );
+  const [selectedSavedId, setSelectedSavedId] = useState<string>('');
+  const [saveProgramName, setSaveProgramName] = useState<string>('');
+  const [libraryNotice, setLibraryNotice] = useState<string | null>(null);
 
   // Source selector (default to instant browser-local safe tracer!)
   const [sourceKind, setSourceKind] = useState<TraceSourceKind>('browser');
@@ -218,6 +253,9 @@ export function CodeStudioPage({
     const intervalId = window.setInterval(() => {
       setStepIndex((prev) => {
         if (prev >= totalSteps - 1) {
+          if (looping) {
+            return 0;
+          }
           setIsPlaying(false);
           return totalSteps - 1;
         }
@@ -226,30 +264,139 @@ export function CodeStudioPage({
     }, SPEED_INTERVAL_MS[speed]);
 
     return () => window.clearInterval(intervalId);
-  }, [isPlaying, speed, totalSteps]);
+  }, [isPlaying, speed, totalSteps, looping]);
+
+  const executeBrowserTrace = useCallback(
+    (
+      nextOverrides: VariableOverride[],
+      jumpToSeq?: number,
+      autoPlayTimelapse = true,
+    ) => {
+      setTraceError(null);
+      setWasmStatus(null);
+      setPreviewProposal(null);
+      const traced = runBrowserLocalTrace(code, language, {
+        stdin,
+        variableOverrides: nextOverrides,
+      });
+      setTraceSession(traced.session);
+      const fname =
+        saveProgramName.trim() ||
+        `${selectedSample.filename.replace(/\.[^.]+$/, '')}${langConfig.extension}`;
+      setTraceFilename(fname);
+      let startStep = 0;
+      if (jumpToSeq !== undefined) {
+        const hit = traced.session.events.findIndex((e) => e.seq >= jumpToSeq);
+        startStep = hit >= 0 ? hit : 0;
+      }
+      setStepIndex(startStep);
+      setViewMode('draft');
+      setIsPlaying(
+        autoPlayTimelapse &&
+          traced.session.events.length > 1 &&
+          !prefersReducedMotion(),
+      );
+      saveCustomRun({
+        title: fname,
+        language,
+        executionMode: traced.session.execution_mode,
+        code,
+        stdin,
+        steps: traced.session.events.length,
+        status: traced.session.status,
+        stdoutPreview: traced.session.stdout.trim().replace(/\s+/g, ' ').slice(0, 80),
+      });
+    },
+    [code, language, langConfig.extension, saveProgramName, selectedSample.filename, stdin],
+  );
 
   const handleTraceOwnCode = useCallback(() => {
-    setIsPlaying(false);
-    setTraceError(null);
-    setWasmStatus(null);
-    setPreviewProposal(null);
-    const traced = runBrowserLocalTrace(code, language, { stdin });
-    setTraceSession(traced.session);
-    const fname = `${selectedSample.filename.replace(/\.[^.]+$/, '')}${langConfig.extension}`;
-    setTraceFilename(fname);
-    setStepIndex(0);
-    setViewMode('draft');
-    saveCustomRun({
-      title: fname,
+    setVariableOverrides([]);
+    executeBrowserTrace([], undefined, true);
+  }, [executeBrowserTrace]);
+
+  const handleEditVariable = useCallback(
+    (variableName: string, newValueExpr: string) => {
+      if (!currentSnapshot) return;
+      const targetSeq = currentSnapshot.event.seq;
+      const nextOverrides: VariableOverride[] = [
+        ...variableOverrides.filter(
+          (o) => !(o.atSeq === targetSeq && o.name === variableName),
+        ),
+        { atSeq: targetSeq, name: variableName, valueExpr: newValueExpr },
+      ].sort((a, b) => a.atSeq - b.atSeq);
+      setVariableOverrides(nextOverrides);
+      setActiveTab('variables');
+      setHighlightedVar(variableName);
+      executeBrowserTrace(nextOverrides, targetSeq, true);
+    },
+    [currentSnapshot, executeBrowserTrace, variableOverrides],
+  );
+
+  const handleRemoveOverride = useCallback(
+    (idx: number) => {
+      const next = variableOverrides.filter((_, i) => i !== idx);
+      setVariableOverrides(next);
+      executeBrowserTrace(next, undefined, false);
+    },
+    [executeBrowserTrace, variableOverrides],
+  );
+
+  const handleSaveCustomProgram = useCallback(() => {
+    const label =
+      saveProgramName.trim() ||
+      `${selectedSample.filename.replace(/\.[^.]+$/, '')}${langConfig.extension}`;
+    const { items, saved } = upsertSavedProgram({
+      id: selectedSavedId || undefined,
+      name: label,
       language,
-      executionMode: traced.session.execution_mode,
       code,
       stdin,
-      steps: traced.session.events.length,
-      status: traced.session.status,
-      stdoutPreview: traced.session.stdout.trim().replace(/\s+/g, ' ').slice(0, 80),
     });
-  }, [code, language, langConfig.extension, selectedSample.filename, stdin]);
+    setSavedPrograms(items);
+    setSelectedSavedId(saved.id);
+    setSaveProgramName(saved.name);
+    setLibraryNotice(`Saved "${saved.name}" locally.`);
+    window.setTimeout(() => setLibraryNotice(null), 2600);
+  }, [code, langConfig.extension, language, saveProgramName, selectedSample.filename, selectedSavedId, stdin]);
+
+  const handleLoadSavedProgram = useCallback(
+    (id: string) => {
+      setSelectedSavedId(id);
+      const found = savedPrograms.find((p) => p.id === id);
+      if (!found) return;
+      onChangeLanguage(found.language);
+      onChangeCode(found.code);
+      onChangeStdin?.(found.stdin);
+      setSaveProgramName(found.name);
+      setVariableOverrides([]);
+      setPreviewProposal(null);
+      setViewMode('draft');
+      setLibraryNotice(`Loaded "${found.name}".`);
+      window.setTimeout(() => setLibraryNotice(null), 2400);
+    },
+    [onChangeCode, onChangeLanguage, onChangeStdin, savedPrograms],
+  );
+
+  const handleNewBlankProgram = useCallback(() => {
+    setSelectedSavedId('');
+    setSaveProgramName(`custom${langConfig.extension}`);
+    onChangeCode(BLANK_TEMPLATES[language]);
+    setVariableOverrides([]);
+    setPreviewProposal(null);
+    setViewMode('draft');
+    setLibraryNotice(`Created new ${langConfig.label} program.`);
+    window.setTimeout(() => setLibraryNotice(null), 2200);
+  }, [langConfig.extension, langConfig.label, language, onChangeCode]);
+
+  const handleDeleteSavedProgram = useCallback(() => {
+    if (!selectedSavedId) return;
+    const next = deleteSavedProgram(selectedSavedId);
+    setSavedPrograms(next);
+    setSelectedSavedId('');
+    setLibraryNotice('Removed saved program.');
+    window.setTimeout(() => setLibraryNotice(null), 2200);
+  }, [selectedSavedId]);
 
   const handleRunPyodide = useCallback(async () => {
     if (language !== 'python') return;
@@ -924,6 +1071,94 @@ export function CodeStudioPage({
         </div>
       </div>
 
+      {/* Saved Custom Programs Library */}
+      <div className="saved-bar" role="region" aria-label="Saved custom programs">
+        <div className="toolbar-group" style={{ flex: 1 }}>
+          <span className="stat-label">My Programs</span>
+          <select
+            className="select-control"
+            value={selectedSavedId}
+            onChange={(e) => handleLoadSavedProgram(e.target.value)}
+            aria-label="Load saved custom program"
+          >
+            <option value="">
+              {savedPrograms.length === 0
+                ? 'No saved programs yet'
+                : `Load saved (${savedPrograms.length})…`}
+            </option>
+            {savedPrograms.map((prog) => (
+              <option key={prog.id} value={prog.id}>
+                [{prog.language.toUpperCase()}] {prog.name}
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            className="input-control mono"
+            style={{ width: 170 }}
+            value={saveProgramName}
+            onChange={(e) => setSaveProgramName(e.target.value)}
+            placeholder={`name${langConfig.extension}`}
+            aria-label="Custom program name"
+          />
+          <button type="button" className="btn btn--sm btn--primary" onClick={handleSaveCustomProgram}>
+            Save Program
+          </button>
+          <button type="button" className="btn btn--sm" onClick={handleNewBlankProgram}>
+            New Blank
+          </button>
+          {selectedSavedId ? (
+            <button type="button" className="btn btn--sm" onClick={handleDeleteSavedProgram}>
+              Delete
+            </button>
+          ) : null}
+        </div>
+        {libraryNotice ? (
+          <span className="pill pill--ok" role="status">
+            {libraryNotice}
+          </span>
+        ) : null}
+      </div>
+
+      {/* Active Time-Travel Variable Overrides */}
+      {variableOverrides.length > 0 ? (
+        <div className="override-bar" role="region" aria-label="Active variable overrides">
+          <div className="toolbar-group">
+            <span className="pill pill--cyan">Time-Travel Overrides Active</span>
+            {variableOverrides.map((ov, idx) => (
+              <span key={`${ov.atSeq}-${ov.name}-${idx}`} className="pill mono">
+                @{ov.atSeq}: {ov.name} = {ov.valueExpr}
+                <button
+                  type="button"
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color: 'inherit',
+                    cursor: 'pointer',
+                    padding: '0 2px',
+                    marginLeft: 4,
+                  }}
+                  onClick={() => handleRemoveOverride(idx)}
+                  aria-label={`Remove override for ${ov.name}`}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="btn btn--sm"
+            onClick={() => {
+              setVariableOverrides([]);
+              executeBrowserTrace([], undefined, false);
+            }}
+          >
+            Clear All
+          </button>
+        </div>
+      ) : null}
+
       {/* Draft vs Trace Source switcher */}
       {activeSession && activeSession.execution_mode !== 'browser_local' ? (
         <div className="viz-source-banner" role="region" aria-label="Editor source mode">
@@ -1052,6 +1287,11 @@ export function CodeStudioPage({
               <VariableInspector
                 snapshot={currentSnapshot}
                 highlightedVariable={highlightedVar}
+                onEditVariable={
+                  !activeSession || activeSession.execution_mode === 'browser_local'
+                    ? handleEditVariable
+                    : undefined
+                }
               />
             ) : null}
 
@@ -1095,6 +1335,17 @@ export function CodeStudioPage({
         onReset={handleResetPlayback}
         onSeek={handleSeek}
         onChangeSpeed={setSpeed}
+      />
+
+      <Timelapse3DView
+        session={activeSession}
+        snapshots={snapshots}
+        stepIndex={clampedStepIndex}
+        isPlaying={isPlaying}
+        looping={looping}
+        onTogglePlay={handleTogglePlay}
+        onToggleLoop={() => setLooping((v) => !v)}
+        onSeek={handleSeek}
       />
 
       {chatOpen ? (

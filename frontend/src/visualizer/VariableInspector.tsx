@@ -1,3 +1,4 @@
+import { useState, type FormEvent } from 'react';
 import { EmptyState } from '../components/EmptyState';
 import { IconShield } from '../components/Icons';
 import {
@@ -9,17 +10,23 @@ import {
 interface VariableInspectorProps {
   snapshot: StepSnapshot | null;
   highlightedVariable?: string | null;
+  onEditVariable?: (variableName: string, newValueExpr: string) => void;
 }
 
 function VariableRow({
   variable,
   isJustChanged,
   isFocused,
+  onEditVariable,
 }: {
   variable: VariableSnapshot;
   isJustChanged: boolean;
   isFocused: boolean;
+  onEditVariable?: (variableName: string, newValueExpr: string) => void;
 }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(variable.value.repr);
+
   const parsed = parseCollectionPreview(variable.value);
   const badgeClass =
     variable.changeKind === 'created'
@@ -34,6 +41,13 @@ function VariableRow({
       : variable.changeKind === 'updated'
         ? 'updated'
         : 'arg';
+
+  const handleApply = (e: FormEvent) => {
+    e.preventDefault();
+    if (!draft.trim()) return;
+    onEditVariable?.(variable.name, draft.trim());
+    setEditing(false);
+  };
 
   return (
     <div
@@ -55,8 +69,44 @@ function VariableRow({
             </span>
           ) : null}
         </div>
-        <span className={badgeClass}>{changeLabel}</span>
+        <div className="toolbar-group" style={{ gap: 5 }}>
+          <span className={badgeClass}>{changeLabel}</span>
+          {onEditVariable && !variable.value.redacted ? (
+            <button
+              type="button"
+              className="chip-btn"
+              onClick={() => {
+                setDraft(variable.value.repr);
+                setEditing((v) => !v);
+              }}
+              title="Change this variable at the current step and re-trace all following lines"
+            >
+              {editing ? 'Cancel' : 'Edit'}
+            </button>
+          ) : null}
+        </div>
       </div>
+
+      {editing ? (
+        <form className="var-edit-row" onSubmit={handleApply}>
+          <input
+            type="text"
+            className="input-control mono"
+            style={{ flex: 1, padding: '4px 8px', fontSize: '0.78rem' }}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setEditing(false);
+            }}
+            placeholder="e.g. 99, 'hi', [1,2,3], true"
+            aria-label={`New value for ${variable.name}`}
+            autoFocus
+          />
+          <button type="submit" className="btn btn--primary btn--sm">
+            Apply &amp; Re-trace
+          </button>
+        </form>
+      ) : null}
 
       <div className="viz-var-values">
         {variable.previousValue ? (
@@ -109,6 +159,7 @@ function VariableRow({
 export function VariableInspector({
   snapshot,
   highlightedVariable = null,
+  onEditVariable,
 }: VariableInspectorProps) {
   if (!snapshot) {
     return (
@@ -116,7 +167,7 @@ export function VariableInspector({
         compact
         badge="No trace loaded"
         title="Variable Inspector awaits trace data"
-        description="Load a trusted fixture or simulated mock scenario to inspect variable creation, updates, types, and values."
+        description="Trace any custom program to inspect variables and edit any value mid-execution to re-trace all following lines."
       />
     );
   }
@@ -138,7 +189,7 @@ export function VariableInspector({
         }
         description={
           snapshot.completion
-            ? 'Step backward on the timeline to inspect variables while stack frames were still active.'
+            ? 'Step backward on the timeline to inspect or mutate variables while stack frames were still active.'
             : 'Advance to the next step to observe variable assignments and mutations.'
         }
       />
@@ -178,6 +229,7 @@ export function VariableInspector({
                     variable={variable}
                     isJustChanged={isJustChanged}
                     isFocused={isFocused}
+                    onEditVariable={onEditVariable}
                   />
                 );
               })}
